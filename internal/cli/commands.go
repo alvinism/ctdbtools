@@ -1143,13 +1143,17 @@ func findCTDBOffset(proc *accuraterip.Processor, ctdbSyndrome [][]uint16, stride
 		return 0
 	}
 
-	// Search for matching offset in range [-(stride/2)+1, (stride/2)-1]
+	// Search for matching offset in range [-(stride/2)+1, (stride/2)-1].
+	// The returned value is fed directly into SyndromeWithOffset by callers, so
+	// it must be the same argument that aligns the full syndrome. SyndromeFirstRow
+	// and SyndromeWithOffset share a sign convention, so we search that argument
+	// directly and return it as-is (previously it matched SyndromeFirstRow(-offset)
+	// but returned +offset, forcing the caller to fall back to a brute-force scan).
 	for offset := 1 - strideHalf; offset < strideHalf; offset++ {
 		if offset == 0 {
 			continue
 		}
-		// CUETools uses -offset for syndrome lookup
-		localRow := parityState.SyndromeFirstRow(-offset)
+		localRow := parityState.SyndromeFirstRow(offset)
 		if localRow == nil {
 			continue
 		}
