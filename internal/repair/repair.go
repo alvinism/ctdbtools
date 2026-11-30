@@ -169,13 +169,24 @@ func AnalyzeEntry(
 	// Get local syndrome at the detected offset
 	localSyn := proc.Parity().SyndromeWithOffset(offset, len(ctdbSyndrome))
 	if localSyn == nil {
+		// Must not leave ErrorCount at 0: callers treat ErrorCount == 0 as a
+		// perfect match.
 		candidate.CanRepair = false
+		candidate.ErrorCount = -1
+		candidate.Reason = fmt.Sprintf("could not compute local parity at offset %d", offset)
 		return candidate, nil
 	}
 
 	// Check for perfect match first
 	xorSyn := parity.XORSyndromes(localSyn, ctdbSyndrome)
-	if parity.IsZeroSyndrome(xorSyn) {
+	if xorSyn == nil {
+		candidate.CanRepair = false
+		candidate.ErrorCount = -1
+		candidate.Reason = "parity data does not match local layout"
+		return candidate, nil
+	}
+	candidate.DiffRows, candidate.TotalRows = countDiffRows(xorSyn)
+	if candidate.DiffRows == 0 {
 		candidate.ErrorCount = 0
 		candidate.CanRepair = true
 		candidate.ErrorPositions = "(no errors)"
@@ -190,6 +201,8 @@ func AnalyzeEntry(
 	if err != nil {
 		candidate.CanRepair = false
 		candidate.ErrorCount = -1
+		candidate.Reason = fmt.Sprintf("too many errors (rip differs from CTDB in %d of %d parity rows)",
+			candidate.DiffRows, candidate.TotalRows)
 		return candidate, nil
 	}
 
@@ -218,6 +231,19 @@ func AnalyzeEntry(
 	}
 
 	return candidate, nil
+}
+
+// countDiffRows counts syndrome rows with any non-zero value.
+func countDiffRows(xorSyn [][]uint16) (diff, total int) {
+	for _, row := range xorSyn {
+		for _, v := range row {
+			if v != 0 {
+				diff++
+				break
+			}
+		}
+	}
+	return diff, len(xorSyn)
 }
 
 // findOffset searches for the matching drive offset.
