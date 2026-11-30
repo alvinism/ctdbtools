@@ -174,7 +174,7 @@ func fetchParityParallel(ctx context.Context, client network.CTDBClient,
 // This is called after audio processing completes to process the pre-fetched CTDB response.
 // Note: Pregap correction is now applied in the Verify/Repair functions before calling this,
 // so the layout passed here already has the correct pregap values.
-func processCTDBResult(ctx context.Context, layout toc.Layout, proc *accuraterip.Processor, result ctdbResult, verbose bool) error {
+func processCTDBResult(ctx context.Context, layout toc.Layout, proc *accuraterip.Processor, result ctdbResult, prefetched map[int][][]uint16, verbose bool) error {
 	tocID, tocErr := layout.TOCID()
 
 	if result.err != nil {
@@ -191,7 +191,7 @@ func processCTDBResult(ctx context.Context, layout toc.Layout, proc *accuraterip
 		return result.err
 	}
 
-	return processCTDBResponse(ctx, layout, proc, result.resp, verbose)
+	return processCTDBResponse(ctx, layout, proc, result.resp, prefetched, verbose)
 }
 
 // VerifyOptions holds parameters for a verify run.
@@ -322,9 +322,16 @@ func Verify(ctx context.Context, opts VerifyOptions) error {
 
 	// Start CTDB query in background (runs concurrently with audio decoding)
 	// This overlaps network I/O with CPU-bound audio processing for ~2s savings
+	// Parity is downloaded as soon as the CTDB result arrives, in parallel
+	// with audio processing (as Repair does), rather than one entry at a
+	// time afterwards.
 	var ctdbCh <-chan ctdbResult
+	var parityCh <-chan parityResult
 	if opts.QueryCTDB {
 		ctdbCh = startCTDBQuery(ctx, layout.TOCString())
+		if opts.CalcParity {
+			ctdbCh, parityCh = startParityFetch(ctx, ctdbCh)
+		}
 	}
 
 	// Create progress reporter if enabled
@@ -408,6 +415,8 @@ func Verify(ctx context.Context, opts VerifyOptions) error {
 		fmt.Println()
 	}
 
+	var arPrefetch <-chan arResult
+
 	// Query CTDB first (matches CueTools output order)
 	// Wait for async CTDB result (started before audio processing)
 	if opts.QueryCTDB && ctdbCh != nil {
@@ -428,7 +437,19 @@ func Verify(ctx context.Context, opts VerifyOptions) error {
 		}
 
 		// Now process CTDB result with corrected layout
-		if err := processCTDBResult(ctx, layout, proc, ctdbRes, opts.Verbose); err != nil {
+		// The layout is final now: start the AccurateRip lookup so it
+		// overlaps with CTDB analysis.
+		if opts.QueryAR {
+			arPrefetch = startARQuery(ctx, layout)
+		}
+
+		var prefetched map[int][][]uint16
+		if parityCh != nil {
+			if pr := <-parityCh; pr.err == nil {
+				prefetched = pr.data
+			}
+		}
+		if err := processCTDBResult(ctx, layout, proc, ctdbRes, prefetched, opts.Verbose); err != nil {
 			// Print TOCID with error status
 			tocID, tocErr := layout.TOCID()
 			if tocErr != nil {
@@ -441,7 +462,7 @@ func Verify(ctx context.Context, opts VerifyOptions) error {
 
 	// Query AccurateRip (now uses the corrected layout with pregap applied)
 	if opts.QueryAR {
-		if err := queryAccurateRip(ctx, layout, proc, opts.Verbose); err != nil {
+		if err := queryAccurateRip(ctx, layout, proc, arPrefetch, opts.Verbose); err != nil {
 			// Print AccurateRip ID with error status
 			arID, _ := layout.AccurateRipID()
 			if arID != "" {
@@ -477,16 +498,50 @@ func Verify(ctx context.Context, opts VerifyOptions) error {
 const arOffsetRange = 5*588 - 1
 
 // queryAccurateRip queries the AccurateRip database and displays results.
-func queryAccurateRip(ctx context.Context, layout toc.Layout, proc *accuraterip.Processor, verbose bool) error {
+// arResult is an AccurateRip lookup started ahead of time (startARQuery).
+type arResult struct {
+	arID   string
+	tracks int
+	resp   *network.ARResponse
+	err    error
+}
+
+// startARQuery looks up the AccurateRip entry for layout in the background.
+func startARQuery(ctx context.Context, layout toc.Layout) <-chan arResult {
+	ch := make(chan arResult, 1)
+	arID, err := layout.AccurateRipID()
+	if err != nil {
+		close(ch)
+		return ch
+	}
+	tracks := layout.AudioTracks
+	go func() {
+		client := network.NewAccurateRipClient(network.NewHTTPClient())
+		resp, err := client.Query(ctx, arID, tracks)
+		ch <- arResult{arID: arID, tracks: tracks, resp: resp, err: err}
+	}()
+	return ch
+}
+
+// queryAccurateRip compares local CRCs with AccurateRip. pre, if not nil, is
+// a lookup started earlier; it is used only if it was for the same ID.
+func queryAccurateRip(ctx context.Context, layout toc.Layout, proc *accuraterip.Processor, pre <-chan arResult, verbose bool) error {
 	arID, err := layout.AccurateRipID()
 	if err != nil {
 		return fmt.Errorf("failed to compute AccurateRip ID: %w", err)
 	}
 
-	httpClient := network.NewHTTPClient()
-	arClient := network.NewAccurateRipClient(httpClient)
-
-	resp, err := arClient.Query(ctx, arID, layout.AudioTracks)
+	var resp *network.ARResponse
+	fetched := false
+	if pre != nil {
+		if r, ok := <-pre; ok && r.arID == arID && r.tracks == layout.AudioTracks {
+			resp, err, fetched = r.resp, r.err, true
+		}
+	}
+	if !fetched {
+		arClient := network.NewAccurateRipClient(network.NewHTTPClient())
+		resp, err = arClient.Query(ctx, arID, layout.AudioTracks)
+	}
 	if err != nil {
 		if err == network.ErrNotFound {
 			fmt.Printf("\n[AccurateRip ID: %s] not found.\n", arID)
@@ -706,7 +761,9 @@ func formatFramesAsTime(frames int) string {
 
 // processCTDBResponse processes a CTDB response and displays results.
 // This is the core processing logic used by both queryCTDB (sync) and processCTDBResult (async).
-func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accuraterip.Processor, resp *network.CTDBResponse, verbose bool) error {
+// prefetched maps entry index to parity syndromes already downloaded
+// (startParityFetch); entries missing from it are fetched here.
+func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accuraterip.Processor, resp *network.CTDBResponse, prefetched map[int][][]uint16, verbose bool) error {
 	tocStr := layout.TOCString()
 	tocID, tocErr := layout.TOCID()
 
@@ -780,7 +837,7 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 		}
 	}
 
-	for _, entry := range resp.Entries {
+	for entryIdx, entry := range resp.Entries {
 		if len(entry.TrackCRCs) != layout.AudioTracks {
 			continue // skip entries with wrong track count
 		}
@@ -813,7 +870,11 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 		//
 		// See docs/CTDB_ALGORITHM.md for detailed algorithm explanation.
 		if entry.HasParity != "" && proc.Parity() != nil {
-			ctdbSyndrome, err := ctdbClient.FetchParity(ctx, &entry, entry.Npar)
+			ctdbSyndrome, ok := prefetched[entryIdx]
+			var err error
+			if !ok || ctdbSyndrome == nil {
+				ctdbSyndrome, err = ctdbClient.FetchParity(ctx, &entry, entry.Npar)
+			}
 			if err == nil && ctdbSyndrome != nil {
 				// Use fast syndrome-based offset detection (O(npar) per offset vs O(samples) for CRC)
 				// strideCount = number of data strides, excluding lead-in/out
@@ -1293,30 +1354,51 @@ func probeSplitTrackDurations(ctx context.Context, sheet *ingest.CueSheet) error
 		}
 	}
 
-	// Probe all file durations first
+	// Probe all file durations first. Files are independent, so the ffprobe
+	// calls run concurrently (bounded); results are the same as probing in
+	// order, and notices are printed in file order afterwards.
 	fileDurations := make([]int, len(sheet.Sources))
 	fileSamples := make([]int64, len(sheet.Sources))
+	paths := make([]string, len(sheet.Sources))
+	errs := make([]error, len(sheet.Sources))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
 	for i, src := range sheet.Sources {
 		if src.FilePath == "" {
 			continue
 		}
-
 		audioPath := src.FilePath
 		if sheet.CueDir != "" {
 			audioPath = sheet.CueDir + "/" + audioPath
 		}
-
-		frames, err := ingest.ProbeDurationFrames(ctx, audioPath)
-		if err != nil {
-			return fmt.Errorf("failed to probe %s: %w", audioPath, err)
+		paths[i] = audioPath
+		wg.Add(1)
+		go func(i int, audioPath string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			frames, err := ingest.ProbeDurationFrames(ctx, audioPath)
+			if err != nil {
+				errs[i] = fmt.Errorf("failed to probe %s: %w", audioPath, err)
+				return
+			}
+			samples, err := ingest.ProbeSampleCount(ctx, audioPath)
+			if err != nil {
+				errs[i] = fmt.Errorf("failed to probe sample count of %s: %w", audioPath, err)
+				return
+			}
+			fileDurations[i], fileSamples[i] = frames, samples
+		}(i, audioPath)
+	}
+	wg.Wait()
+	for i := range sheet.Sources {
+		if errs[i] != nil {
+			return errs[i]
 		}
-		fileDurations[i] = frames
-
-		samples, err := ingest.ProbeSampleCount(ctx, audioPath)
-		if err != nil {
-			return fmt.Errorf("failed to probe sample count of %s: %w", audioPath, err)
+		if paths[i] == "" {
+			continue
 		}
-		fileSamples[i] = samples
+		frames, samples := fileDurations[i], fileSamples[i]
 
 		// Split-track rips should be whole CD frames. If not (e.g. a ripper
 		// dropped the last few samples), the layout rounds to whole frames;
@@ -1328,7 +1410,7 @@ func probeSplitTrackDurations(ctx context.Context, sheet *ingest.CueSheet) error
 				what, n = "beyond", -diff
 			}
 			fmt.Printf("Note: %s is not CD-frame aligned (%d samples %s %d frames); treating it as %d frames.\n",
-				filepath.Base(audioPath), n, what, frames, frames)
+				filepath.Base(paths[i]), n, what, frames, frames)
 		}
 	}
 
