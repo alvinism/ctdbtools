@@ -816,40 +816,30 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 			ctdbSyndrome, err := ctdbClient.FetchParity(ctx, &entry, entry.Npar)
 			if err == nil && ctdbSyndrome != nil {
 				// Use fast syndrome-based offset detection (O(npar) per offset vs O(samples) for CRC)
-				offset = findCTDBOffset(proc, ctdbSyndrome, stride, entry.Npar)
-				offsetDetected = true
 				// strideCount = number of data strides, excluding lead-in/out
 				// The -2 accounts for first and last strides being excluded
 				// This matches CueTools CDRepair.cs:30
 				strideCount := ((finalSampleCount - pregap) * 2) / stride - 2
 				pregap16bit := pregap * 2
 
-				// Build list of offsets to try, in priority order:
-				// 1. This entry's detected offset (from syndrome matching - already accurate)
-				// 2. Best offset from any matching entry (handles cross-offset comparison)
-				// 3. Offset 0 (most common case)
-				offsetsToTry := []int{}
-				if offset != 0 {
-					offsetsToTry = append(offsetsToTry, offset)
+				// Candidate offsets from the first syndrome row only (see
+				// repair.OffsetCandidates; mirrors CUETools FindOffset).
+				candidates, exact := repair.OffsetCandidates(proc.Parity().State(), ctdbSyndrome[0], stride, entry.Npar, strideCount)
+				if exact {
+					offset = candidates[0]
 				}
-				if bestOffset != 0 && bestOffset != offset {
-					offsetsToTry = append(offsetsToTry, bestOffset)
-				}
-				offsetsToTry = append(offsetsToTry, 0)
+				offsetDetected = true
 
-				// tryOffset attempts RS-based error detection at a specific offset.
+				// tryOffset runs the full-syndrome check at one offset.
 				// Returns: (success, errorCount, errorPositions)
 				// - success=true, errorCount=0: Perfect syndrome match (no errors)
 				// - success=true, errorCount>0: Errors found and located
 				// - success=false: RS decoder failed (wrong offset or too many errors)
 				tryOffset := func(tryOff int) (bool, int, []int) {
-					// Get local syndrome adjusted for this offset
-					localSyn := proc.Parity().SyndromeWithOffset(tryOff, len(ctdbSyndrome))
+					localSyn := proc.Parity().State().SyndromeWithOffsetN(tryOff, len(ctdbSyndrome), entry.Npar)
 					if localSyn == nil {
 						return false, -1, nil
 					}
-
-					// XOR syndromes: if result is all zeros, perfect match
 					xorSyn := parity.XORSyndromes(localSyn, ctdbSyndrome)
 					if xorSyn == nil {
 						return false, -1, nil // Syndromes incompatible
@@ -857,28 +847,22 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 					if parity.IsZeroSyndrome(xorSyn) {
 						return true, 0, nil // Perfect match
 					}
-
-					// Use RS decoder to find error positions
-					// This uses Berlekamp-Massey to find error locator polynomial,
-					// then Chien search to find the roots (error positions)
 					rs := parity.NewRsDecode(entry.Npar)
 					errCount, errPositions := rs.DetectErrorsWithOffset(
 						localSyn, ctdbSyndrome, stride, strideCount, pregap16bit, tryOff)
 					return errCount > 0 && errPositions != nil, errCount, errPositions
 				}
 
-				// Try priority offsets first
+				// Accept the first candidate that passes the full check.
 				foundMatch := false
 				var matchOffset int
 				var errCount int
 				var errPositions []int
-
-				for _, tryOff := range offsetsToTry {
+				for _, tryOff := range candidates {
 					if verbose {
 						fmt.Printf("  DEBUG: Trying offset=%d for syndrome\n", tryOff)
 					}
-					success, ec, ep := tryOffset(tryOff)
-					if success {
+					if success, ec, ep := tryOffset(tryOff); success {
 						foundMatch = true
 						matchOffset = tryOff
 						errCount = ec
@@ -888,44 +872,6 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 								entry.Confidence, tryOff, ec)
 						}
 						break
-					}
-				}
-
-				// If priority offsets didn't work, search the full ±arOffsetRange
-				// This is necessary because CTDB entries may have been submitted by users
-				// with completely different drive offsets. For example:
-				// - Our rip: offset 0
-				// - Entry 1: submitted at offset +667 (matches via CRC)
-				// - Entry 2: submitted at offset -1252 (no CRC match, need to search)
-				//
-				// The RS decoder will only succeed at the correct offset, so we search
-				// until we find an offset where ChienSearch finds all roots.
-				if !foundMatch {
-					for searchOff := -arOffsetRange; searchOff <= arOffsetRange; searchOff++ {
-						// Skip offsets we already tried
-						alreadyTried := false
-						for _, tried := range offsetsToTry {
-							if searchOff == tried {
-								alreadyTried = true
-								break
-							}
-						}
-						if alreadyTried {
-							continue
-						}
-
-						success, ec, ep := tryOffset(searchOff)
-						if success {
-							foundMatch = true
-							matchOffset = searchOff
-							errCount = ec
-							errPositions = ep
-							if verbose {
-								fmt.Printf("  DEBUG CTDB Entry (conf=%d): Found at search offset=%d, errCount=%d\n",
-									entry.Confidence, searchOff, ec)
-							}
-							break
-						}
 					}
 				}
 
@@ -1135,49 +1081,6 @@ func findCTDBOffsetByCRC(proc *accuraterip.Processor, expectedCRC uint32, stride
 
 	return 0 // No match found (rip may have errors, or disc not in database at any offset)
 }
-
-// findCTDBOffset searches for the matching drive offset by comparing local syndrome first row with CTDB syndrome.
-// Returns 0 if no syndrome data is available or no match is found.
-// This implements the CueTools FindOffset algorithm: search offsets from -stride/2+1 to +stride/2-1.
-// Uses fast single-row comparison (O(npar) per offset) instead of full syndrome (O(stride × npar²)).
-func findCTDBOffset(proc *accuraterip.Processor, ctdbSyndrome [][]uint16, stride, npar int) int {
-	parityState := proc.Parity()
-	if parityState == nil || ctdbSyndrome == nil || len(ctdbSyndrome) == 0 {
-		return 0
-	}
-
-	strideHalf := stride / 2
-	ctdbFirstRow := ctdbSyndrome[0]
-
-	// First try offset 0 (most common case)
-	localRow := parityState.SyndromeFirstRow(0)
-	if localRow != nil && repair.FirstRowMatch(localRow, ctdbFirstRow, npar) {
-		return 0
-	}
-
-	// Search for matching offset in range [-(stride/2)+1, (stride/2)-1].
-	// The returned value is fed directly into SyndromeWithOffset by callers, so
-	// it must be the same argument that aligns the full syndrome. SyndromeFirstRow
-	// and SyndromeWithOffset share a sign convention, so we search that argument
-	// directly and return it as-is (previously it matched SyndromeFirstRow(-offset)
-	// but returned +offset, forcing the caller to fall back to a brute-force scan).
-	for offset := 1 - strideHalf; offset < strideHalf; offset++ {
-		if offset == 0 {
-			continue
-		}
-		localRow := parityState.SyndromeFirstRow(offset)
-		if localRow == nil {
-			continue
-		}
-		if repair.FirstRowMatch(localRow, ctdbFirstRow, npar) {
-			return offset
-		}
-	}
-
-	return 0 // No match found
-}
-
-
 
 // printDebugLayout prints layout information for debugging.
 func printDebugLayout(layout toc.Layout, stride, laststride int) {

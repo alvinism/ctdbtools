@@ -53,11 +53,11 @@ func Execute(
 	}
 
 	// Find the correct offset (syndrome-based is fast, falls back to CRC)
-	offset := findOffset(proc, entry, ctdbSyndrome, stride, laststride)
+	offset := resolveOffset(proc, entry, ctdbSyndrome, stride, laststride, strideCount, pregap16bit)
 	result.Offset = offset
 
 	// Get local syndrome at the detected offset
-	localSyn := proc.Parity().SyndromeWithOffset(offset, len(ctdbSyndrome))
+	localSyn := proc.Parity().State().SyndromeWithOffsetN(offset, len(ctdbSyndrome), entry.Npar)
 	if localSyn == nil {
 		if reporter != nil {
 			reporter.Finish()
@@ -163,11 +163,11 @@ func AnalyzeEntry(
 	pregap16bit := pregap * 2
 
 	// Find the correct offset (syndrome-based is fast, falls back to CRC)
-	offset := findOffset(proc, entry, ctdbSyndrome, stride, laststride)
+	offset := resolveOffset(proc, entry, ctdbSyndrome, stride, laststride, strideCount, pregap16bit)
 	candidate.Offset = offset
 
 	// Get local syndrome at the detected offset
-	localSyn := proc.Parity().SyndromeWithOffset(offset, len(ctdbSyndrome))
+	localSyn := proc.Parity().State().SyndromeWithOffsetN(offset, len(ctdbSyndrome), entry.Npar)
 	if localSyn == nil {
 		// Must not leave ErrorCount at 0: callers treat ErrorCount == 0 as a
 		// perfect match.
@@ -246,8 +246,8 @@ func countDiffRows(xorSyn [][]uint16) (diff, total int) {
 	return diff, len(xorSyn)
 }
 
-// findOffset searches for the matching drive offset.
-// It uses syndrome-based detection first (fast), then falls back to CRC-based (slow).
+// resolveOffset finds the drive offset used to align the local syndrome with
+// the CTDB entry (in the SyndromeWithOffset argument convention).
 //
 // Offset handling in CTDB repair:
 // - CTDB is offset-free: parity data represents the "correct" audio at offset 0
@@ -255,13 +255,34 @@ func countDiffRows(xorSyn [][]uint16) (diff, total int) {
 // - We detect the offset to align our local syndrome with CTDB syndrome
 // - Corrections are calculated in offset-adjusted space, then applied to original positions
 // - The output audio has the SAME LENGTH as input - we don't shift audio, only fix errors
-func findOffset(proc *accuraterip.Processor, entry *network.CTDBEntry, ctdbSyndrome [][]uint16, stride, laststride int) int {
-	// Try syndrome-based detection first (fast O(npar) per offset vs O(samples) for CRC)
-	if ctdbSyndrome != nil && proc.Parity() != nil {
-		if offset := findOffsetBySyndrome(proc, ctdbSyndrome, stride, entry.Npar); offset != 0 {
-			return offset
+//
+// Candidates come from the first syndrome row (OffsetCandidates, as CUETools
+// FindOffset); the first one whose full syndrome matches or decodes wins. If
+// none does, the entry is not repairable and we fall back to the exact
+// first-row match or the disc-CRC search, so the reported reason is computed
+// at the same offset as before.
+func resolveOffset(proc *accuraterip.Processor, entry *network.CTDBEntry, ctdbSyndrome [][]uint16,
+	stride, laststride, strideCount, pregap16bit int) int {
+	if len(ctdbSyndrome) > 0 && proc.Parity() != nil {
+		ps := proc.Parity().State()
+		cands, exact := OffsetCandidates(ps, ctdbSyndrome[0], stride, entry.Npar, strideCount)
+		rs := parity.NewRsDecode(entry.Npar)
+		for _, off := range cands {
+			localSyn := ps.SyndromeWithOffsetN(off, len(ctdbSyndrome), entry.Npar)
+			xorSyn := parity.XORSyndromes(localSyn, ctdbSyndrome)
+			if xorSyn == nil {
+				continue
+			}
+			if parity.IsZeroSyndrome(xorSyn) {
+				return off
+			}
+			if _, _, err := rs.CalculateCorrections(localSyn, ctdbSyndrome, stride, strideCount, pregap16bit, off); err == nil {
+				return off
+			}
 		}
-		// Syndrome-based found offset 0, verify it's correct using CRC
+		if exact {
+			return cands[0]
+		}
 		if proc.DiscCTDBCRC(0, stride, laststride) == entry.CRC32 {
 			return 0
 		}
@@ -270,54 +291,6 @@ func findOffset(proc *accuraterip.Processor, entry *network.CTDBEntry, ctdbSyndr
 	// Fall back to CRC-based detection (slow but works without syndrome data)
 	return findOffsetByCRC(proc, entry.CRC32, stride, laststride)
 }
-
-// findOffsetBySyndrome searches for offset by comparing syndrome first row.
-// This is much faster than CRC-based search: O(npar) per offset instead of O(samples).
-// It uses fast single-row comparison (O(npar) per offset) instead of full syndrome (O(stride × npar²)).
-// This mirrors CUETools CDRepair.cs FindOffset which only checks the first syndrome row.
-func findOffsetBySyndrome(proc *accuraterip.Processor, ctdbSyndrome [][]uint16, stride, npar int) int {
-	parityState := proc.Parity()
-	if parityState == nil || ctdbSyndrome == nil || len(ctdbSyndrome) == 0 {
-		return 0
-	}
-
-	strideHalf := stride / 2
-	ctdbFirstRow := ctdbSyndrome[0]
-
-	// The returned value is fed directly into SyndromeWithOffset by the caller,
-	// so it must be the same argument that aligns the full syndrome with CTDB.
-	// SyndromeFirstRow and SyndromeWithOffset share the same sign convention, so
-	// we search over the SyndromeWithOffset argument directly and return it as-is.
-	//
-	// NOTE: a previous version matched on SyndromeFirstRow(-offset) but returned
-	// +offset, so repair fed the wrong-signed offset into SyndromeWithOffset and
-	// aborted with "too many errors per stride row". (Verify masked this by
-	// brute-force searching every offset; repair has no such fallback.)
-
-	// First try offset 0 (most common case)
-	localRow := parityState.SyndromeFirstRow(0)
-	if localRow != nil && FirstRowMatch(localRow, ctdbFirstRow, npar) {
-		return 0
-	}
-
-	// Search for matching offset in range [-(stride/2)+1, (stride/2)-1]
-	// CUETools: for (int offset = 1 - stride / 2; offset < stride / 2; offset++)
-	for offset := 1 - strideHalf; offset < strideHalf; offset++ {
-		if offset == 0 {
-			continue
-		}
-		localRow := parityState.SyndromeFirstRow(offset)
-		if localRow == nil {
-			continue
-		}
-		if FirstRowMatch(localRow, ctdbFirstRow, npar) {
-			return offset
-		}
-	}
-
-	return 0
-}
-
 
 // findOffsetByCRC searches for offset by comparing disc CRC (slow fallback).
 func findOffsetByCRC(proc *accuraterip.Processor, expectedCRC uint32, stride, laststride int) int {

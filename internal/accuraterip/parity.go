@@ -204,6 +204,17 @@ func (ps *ParityState) Syndrome() [][]uint16 {
 // This is O(npar²) per offset instead of O(stride × npar²) for full syndrome.
 // This mirrors CUETools GetSyndrome(npar, 1, -offset) used in FindOffset.
 func (ps *ParityState) SyndromeFirstRow(offset int) []uint16 {
+	return ps.SyndromeFirstRowN(offset, ps.MaxNpar)
+}
+
+// SyndromeFirstRowN is SyndromeFirstRow limited to the first npar syndrome
+// columns (npar <= MaxNpar). Each column is computed independently, so the
+// result equals the first npar columns of SyndromeFirstRow at lower cost.
+func (ps *ParityState) SyndromeFirstRowN(offset, npar int) []uint16 {
+	if npar <= 0 || npar > ps.MaxNpar {
+		return nil
+	}
+
 	// Check offset is within buffer bounds
 	maxOffset := len(ps.leadIn) / 4
 	if offset > maxOffset || offset < -maxOffset {
@@ -211,7 +222,7 @@ func (ps *ParityState) SyndromeFirstRow(offset int) []uint16 {
 	}
 
 	// Compute just row 0 with offset adjustment
-	syn := parity.Parity2SyndromeRow16(0, ps.Stride, ps.MaxNpar, ps.MaxNpar, ps.Parity, -offset*2)
+	syn := parity.Parity2SyndromeRow16(0, ps.Stride, npar, ps.MaxNpar, ps.Parity, -offset*2)
 	if syn == nil {
 		return nil
 	}
@@ -229,7 +240,7 @@ func (ps *ParityState) SyndromeFirstRow(offset int) []uint16 {
 		leadOutIdx := ps.LastStride - part - 1
 		leadInIdx := ps.Stride + part
 		if leadOutIdx >= 0 && leadOutIdx < len(ps.leadOut) && leadInIdx >= 0 && leadInIdx < len(ps.leadIn) {
-			for i := 0; i < ps.MaxNpar; i++ {
+			for i := 0; i < npar; i++ {
 				synI := int(syn[i])
 				synI = g.MulExp(synI, i)
 				synI ^= int(ps.leadOut[leadOutIdx]) ^ g.MulExp(int(ps.leadIn[leadInIdx]), (i*ps.strideCount)%g.MaxVal())
@@ -241,7 +252,7 @@ func (ps *ParityState) SyndromeFirstRow(offset int) []uint16 {
 		leadOutIdx := ps.LastStride + ps.Stride - part - 1
 		leadInIdx := part
 		if leadOutIdx >= 0 && leadOutIdx < len(ps.leadOut) && leadInIdx >= 0 && leadInIdx < len(ps.leadIn) {
-			for i := 0; i < ps.MaxNpar; i++ {
+			for i := 0; i < npar; i++ {
 				synI := int(syn[i])
 				synI ^= int(ps.leadOut[leadOutIdx]) ^ g.MulExp(int(ps.leadIn[leadInIdx]), (i*ps.strideCount)%g.MaxVal())
 				synI = g.DivExp(synI, i)
@@ -275,6 +286,17 @@ func (ps *ParityState) SyndromeFirstRow(offset int) []uint16 {
 // This allows comparing syndromes computed at different offsets without
 // reprocessing the entire audio file.
 func (ps *ParityState) SyndromeWithOffset(offset int, strides int) [][]uint16 {
+	return ps.SyndromeWithOffsetN(offset, strides, ps.MaxNpar)
+}
+
+// SyndromeWithOffsetN is SyndromeWithOffset limited to the first npar
+// syndrome columns (npar <= MaxNpar). CTDB entries usually carry npar 8 while
+// the local accumulator runs at 16; columns are independent, so this returns
+// exactly the first npar columns of SyndromeWithOffset at about half the cost.
+func (ps *ParityState) SyndromeWithOffsetN(offset, strides, npar int) [][]uint16 {
+	if npar <= 0 || npar > ps.MaxNpar {
+		return nil
+	}
 	if strides == -1 || strides == 0 {
 		strides = ps.Stride
 	}
@@ -286,7 +308,7 @@ func (ps *ParityState) SyndromeWithOffset(offset int, strides int) [][]uint16 {
 		return nil // Offset too large for buffer
 	}
 
-	syn := parity.Parity2Syndrome16(strides, ps.Stride, ps.MaxNpar, ps.MaxNpar, ps.Parity, -offset*2)
+	syn := parity.Parity2Syndrome16(strides, ps.Stride, npar, ps.MaxNpar, ps.Parity, -offset*2)
 	g := parity.Galois16
 	// mirror CUETools AccurateRipVerify.GetSyndrome leadin/leadout adjustments
 	for part2 := 0; part2 < strides; part2++ {
@@ -301,7 +323,7 @@ func (ps *ParityState) SyndromeWithOffset(offset int, strides int) [][]uint16 {
 			if leadOutIdx < 0 || leadOutIdx >= len(ps.leadOut) || leadInIdx < 0 || leadInIdx >= len(ps.leadIn) {
 				continue
 			}
-			for i := 0; i < ps.MaxNpar; i++ {
+			for i := 0; i < npar; i++ {
 				synI := int(syn[part2][i])
 				synI = g.MulExp(synI, i)
 				synI ^= int(ps.leadOut[leadOutIdx]) ^ g.MulExp(int(ps.leadIn[leadInIdx]), (i*ps.strideCount)%g.MaxVal())
@@ -315,7 +337,7 @@ func (ps *ParityState) SyndromeWithOffset(offset int, strides int) [][]uint16 {
 			if leadOutIdx < 0 || leadOutIdx >= len(ps.leadOut) || leadInIdx < 0 || leadInIdx >= len(ps.leadIn) {
 				continue
 			}
-			for i := 0; i < ps.MaxNpar; i++ {
+			for i := 0; i < npar; i++ {
 				synI := int(syn[part2][i])
 				// subtract leadout and leadin, then divide by a^i
 				synI ^= int(ps.leadOut[leadOutIdx]) ^ g.MulExp(int(ps.leadIn[leadInIdx]), (i*ps.strideCount)%g.MaxVal())

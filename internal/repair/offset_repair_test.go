@@ -75,7 +75,7 @@ func applyCorrections(samples []uint32, corrections []parity.ErrorCorrection) []
 // corrupted samples must be detected at the right offset, align with the CTDB
 // syndrome, and have its corrections land on exactly the corrupted samples.
 //
-// Before the fix, findOffsetBySyndrome returned the negated offset (so the
+// Before the fix, the offset search returned the negated offset (so the
 // aligned syndrome was garbage and RS decode failed), and CalculateCorrections
 // placed corrections 2*offset words away from the real errors.
 func TestRepairNonZeroOffset(t *testing.T) {
@@ -109,12 +109,13 @@ func TestRepairNonZeroOffset(t *testing.T) {
 
 			proc := feedProcessor(t, damaged)
 
-			// 1. Offset detection returns the SyndromeWithOffset argument that
+			// 1. Offset resolution returns the SyndromeWithOffset argument that
 			//    aligns this rip with the reference.
-			offset := findOffsetBySyndrome(proc, ctdbSyn, testStride, testNpar)
+			strideCount := (n*2)/testStride - 2
+			offset := resolveOffset(proc, entry, ctdbSyn, testStride, testStride, strideCount, 0)
 			//    With rip[i] = ref[i+d], the aligning argument is -d.
 			if offset != -driveOffset {
-				t.Fatalf("findOffsetBySyndrome = %d, want %d (drive offset %d)", offset, -driveOffset, driveOffset)
+				t.Fatalf("resolveOffset = %d, want %d (drive offset %d)", offset, -driveOffset, driveOffset)
 			}
 
 			// The undamaged rip must align perfectly at the detected offset;
@@ -127,7 +128,6 @@ func TestRepairNonZeroOffset(t *testing.T) {
 			// 2. Corrections computed at that offset hit exactly the damage.
 			localSyn := proc.Parity().SyndromeWithOffset(offset, testStride)
 			pregap16 := 0
-			strideCount := (n*2)/testStride - 2
 			rs := parity.NewRsDecode(testNpar)
 			corrections, errCount, err := rs.CalculateCorrections(localSyn, ctdbSyn, testStride, strideCount, pregap16, offset)
 			if err != nil {
