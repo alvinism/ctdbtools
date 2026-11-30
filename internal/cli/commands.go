@@ -1626,42 +1626,12 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 		}
 	}
 
-	// Start CTDB query first - we need pregap info BEFORE processing audio
-	// This is critical: the processor's syndrome data must be calculated with
-	// sample positions that match CTDB's expectations (offset by pregap)
-	ctdbCh := startCTDBQuery(ctx, layout.TOCString())
-
-	// WAIT for CTDB result to detect pregap BEFORE audio processing
+	// Look up CTDB while the audio is decoded: processing does not depend on
+	// the result (the detected pregap is applied to the layout only after
+	// processing, below). Parity downloads start as soon as the lookup
+	// returns. If the disc is not in CTDB, processing is cancelled.
 	tocID, tocErr := layout.TOCID()
-	ctdbRes := <-ctdbCh
-	if ctdbRes.err != nil {
-		if ctdbRes.err == network.ErrNotFound {
-			if tocErr != nil {
-				fmt.Printf("[CTDB TOCID: (error: %v)] not found.\n", tocErr)
-			} else {
-				fmt.Printf("[CTDB TOCID: %s] not found.\n", tocID)
-			}
-			return fmt.Errorf("no CTDB entries found for this disc")
-		}
-		return fmt.Errorf("CTDB lookup failed: %w", ctdbRes.err)
-	}
-	resp := ctdbRes.resp
-
-	// Print pregap info if detected (but don't apply to layout yet - that's done after audio processing)
-	if ctdbRes.detectedPregap > 0 {
-		fmt.Printf("Pregap length %s.\n", formatFramesAsTime(ctdbRes.detectedPregap))
-	}
-
-	// Print "found" message
-	if tocErr != nil {
-		fmt.Printf("[CTDB TOCID: (error: %v)] found.\n", tocErr)
-	} else {
-		fmt.Printf("[CTDB TOCID: %s] found.\n", tocID)
-	}
-
-	// NOW start parity fetch (from already-received CTDB result)
-	// This runs in parallel with audio processing below
-	parityCh := startParityFetchFromResult(ctx, ctdbRes)
+	ctdbNotify, parityCh := startParityFetch(ctx, startCTDBQuery(ctx, layout.TOCString()))
 
 	// Compute lastStride with corrected layout (now includes pregap)
 	finalSampleCount := layout.AudioLengthFrames() * 588
@@ -1686,7 +1656,7 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 		)
 	}
 
-	// Process audio with CORRECTED layout (parity fetch runs in parallel!)
+	// Process audio (CTDB lookup and parity fetch run in parallel)
 	processOpts := ingest.ProcessOptions{
 		Stride:           opts.Stride,
 		LastStride:       lastStride,
@@ -1698,18 +1668,59 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 		SampleCache:      sampleCache,
 	}
 
-	var err error
-	if isSplitTrack {
-		proc, err = ingest.ProcessCueSheetWithProgress(ctx, sheet, processOpts)
-	} else {
-		audioPath := sheet.Sources[0].FilePath
-		if audioPath != "" && sheet.CueDir != "" {
-			audioPath = sheet.CueDir + "/" + audioPath
-		}
-		proc, err = ingest.ProcessFileWithProgress(ctx, audioPath, layout, processOpts)
+	procCtx, cancelProc := context.WithCancel(ctx)
+	defer cancelProc()
+	type procResult struct {
+		proc *accuraterip.Processor
+		err  error
 	}
-	if err != nil {
-		return fmt.Errorf("failed to process audio: %w", err)
+	procCh := make(chan procResult, 1)
+	go func() {
+		var r procResult
+		if isSplitTrack {
+			r.proc, r.err = ingest.ProcessCueSheetWithProgress(procCtx, sheet, processOpts)
+		} else {
+			audioPath := sheet.Sources[0].FilePath
+			if audioPath != "" && sheet.CueDir != "" {
+				audioPath = sheet.CueDir + "/" + audioPath
+			}
+			r.proc, r.err = ingest.ProcessFileWithProgress(procCtx, audioPath, layout, processOpts)
+		}
+		procCh <- r
+	}()
+
+	ctdbRes := <-ctdbNotify
+	if ctdbRes.err != nil {
+		cancelProc()
+		<-procCh
+		if ctdbRes.err == network.ErrNotFound {
+			if tocErr != nil {
+				fmt.Printf("[CTDB TOCID: (error: %v)] not found.\n", tocErr)
+			} else {
+				fmt.Printf("[CTDB TOCID: %s] not found.\n", tocID)
+			}
+			return fmt.Errorf("no CTDB entries found for this disc")
+		}
+		return fmt.Errorf("CTDB lookup failed: %w", ctdbRes.err)
+	}
+	resp := ctdbRes.resp
+
+	pr := <-procCh
+	if pr.err != nil {
+		return fmt.Errorf("failed to process audio: %w", pr.err)
+	}
+	proc = pr.proc
+
+	// Print pregap info if detected (applied to the layout below)
+	if ctdbRes.detectedPregap > 0 {
+		fmt.Printf("Pregap length %s.\n", formatFramesAsTime(ctdbRes.detectedPregap))
+	}
+
+	// Print "found" message
+	if tocErr != nil {
+		fmt.Printf("[CTDB TOCID: (error: %v)] found.\n", tocErr)
+	} else {
+		fmt.Printf("[CTDB TOCID: %s] found.\n", tocID)
 	}
 
 	// Apply detected pregap correction AFTER audio processing
@@ -1789,21 +1800,34 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 	}
 	fmt.Println()
 
-	// Which tracks already match each CTDB entry (including entries without
-	// parity). Used to avoid "repairing" tracks that a higher-confidence entry
-	// says are already correct.
-	var trackMatches []repair.EntryTrackMatch
-	for i := range resp.Entries {
-		e := &resp.Entries[i]
-		hint := repair.HintOffset(proc, e, i, layout, candidates)
-		trackMatches = append(trackMatches, repair.MatchEntryTracks(proc, e, layout, hint))
+	// matchesAbove reports which tracks already match each CTDB entry with
+	// confidence above conf (including entries without parity). Only those
+	// entries matter for refusing to "repair" tracks a higher-confidence entry
+	// says are already correct (repair.ConflictingTracks), so the per-track
+	// CRC search runs only for them.
+	matchesAbove := func(conf int) []repair.EntryTrackMatch {
+		var m []repair.EntryTrackMatch
+		for i := range resp.Entries {
+			e := &resp.Entries[i]
+			if e.Confidence <= conf {
+				continue
+			}
+			hint := repair.HintOffset(proc, e, i, layout, candidates)
+			m = append(m, repair.MatchEntryTracks(proc, e, layout, hint))
+		}
+		return m
 	}
 
 	// Select candidate
 	var selected *repair.RepairCandidate
 	if opts.Auto {
 		var err error
-		selected, err = repair.SelectAuto(candidates, trackMatches)
+		// SelectAuto only ever picks a highest-confidence candidate.
+		maxConf := 0
+		for _, c := range candidates {
+			maxConf = max(maxConf, c.Entry.Confidence)
+		}
+		selected, err = repair.SelectAuto(candidates, matchesAbove(maxConf))
 		if err != nil {
 			return err
 		}
@@ -1814,7 +1838,7 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 		if selected == nil {
 			return fmt.Errorf("no suitable entry selected")
 		}
-		if conflicts := repair.ConflictingTracks(selected, trackMatches); len(conflicts) > 0 {
+		if conflicts := repair.ConflictingTracks(selected, matchesAbove(selected.Entry.Confidence)); len(conflicts) > 0 {
 			fmt.Printf("WARNING: entry #%d will modify track(s) %v, which already match a higher-confidence CTDB entry.\n",
 				selected.Number, conflicts)
 		}
