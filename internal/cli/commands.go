@@ -824,9 +824,9 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 
 				// Candidate offsets from the first syndrome row only (see
 				// repair.OffsetCandidates; mirrors CUETools FindOffset).
-				candidates, exact := repair.OffsetCandidates(proc.Parity().State(), ctdbSyndrome[0], stride, entry.Npar, strideCount)
-				if exact {
-					offset = candidates[0]
+				candidates, firstExact, hasExact := repair.OffsetCandidates(proc.Parity().State(), ctdbSyndrome[0], stride, entry.Npar, strideCount)
+				if hasExact {
+					offset = firstExact // as before: used by the CRC fallback below
 				}
 				offsetDetected = true
 

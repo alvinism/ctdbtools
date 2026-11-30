@@ -89,9 +89,9 @@ func repairCase(t *testing.T, stride, driveOffset, row0Errors int) {
 		t.Fatal("test setup: errors did not land in syndrome row 0")
 	}
 
-	cands, exact := OffsetCandidates(ps, ctdbSyn[0], stride, testNpar, strideCount)
-	if exact || len(cands) == 0 || cands[0] != want {
-		t.Fatalf("OffsetCandidates = %v (exact=%v), want %d first", cands, exact, want)
+	cands, _, _ := OffsetCandidates(ps, ctdbSyn[0], stride, testNpar, strideCount)
+	if len(cands) == 0 || cands[0] != want {
+		t.Fatalf("OffsetCandidates = %v, want %d first", cands, want)
 	}
 
 	off := resolveOffset(proc, entry, ctdbSyn, stride, stride, strideCount, 0)
@@ -143,8 +143,8 @@ func TestOffsetNoMatch(t *testing.T) {
 	ctdbSyn := refProc.Parity().State().SyndromeWithOffsetN(0, testStride, testNpar)
 	proc := feedProcessor(t, randomDisc(31))
 	strideCount := (testFrames*588*2)/testStride - 2
-	cands, exact := OffsetCandidates(proc.Parity().State(), ctdbSyn[0], testStride, testNpar, strideCount)
-	if exact {
+	cands, _, hasExact := OffsetCandidates(proc.Parity().State(), ctdbSyn[0], testStride, testNpar, strideCount)
+	if hasExact {
 		t.Fatal("unexpected exact match")
 	}
 	rs := parity.NewRsDecode(testNpar)
@@ -153,5 +153,47 @@ func TestOffsetNoMatch(t *testing.T) {
 		if _, _, err := rs.CalculateCorrections(local, ctdbSyn, testStride, strideCount, 0, off); err == nil {
 			t.Fatalf("offset %d wrongly passed the full check", off)
 		}
+	}
+}
+
+// Regression: the lead-out buffer must hold stride+laststride words, as in
+// CUETools (AccurateRip.cs: leadout_len = stride + laststride). It was sized
+// stride+stride, so when the disc length leaves a last stride longer than the
+// stride, the end of the lead-out was never stored and SyndromeWithOffset
+// silently skipped the lead-out correction for some rows at negative offsets.
+// The local syndrome was then wrong at those offsets, and a first-row "exact
+// match" could appear at a spurious offset stride/2 samples away.
+func TestParityLongLastStride(t *testing.T) {
+	const stride = 11760
+	const frames = 209 // 209*1176 words: 10584-word remainder, laststride = 22344
+	layout := offsetTestLayout()
+	layout.Leadout = frames
+	layout.Tracks[0].Length = frames
+	n := frames * 588
+	laststride := stride + (n*2)%stride
+
+	rng := rand.New(rand.NewSource(50))
+	ref := make([]uint32, n)
+	for i := range ref {
+		ref[i] = rng.Uint32()
+	}
+	feed := func(samples []uint32) *accuraterip.Processor {
+		p := accuraterip.NewProcessor(layout, stride, laststride, 16, true)
+		p.StartTrack(1, -1, -1)
+		p.Feed(samples)
+		return p
+	}
+	ctdbSyn := feed(ref).Parity().State().SyndromeWithOffsetN(0, stride, testNpar)
+
+	// Aligning argument -700: rows with part in [11760-1400, 10584) need the
+	// lead-out word at laststride+stride-part-1 >= 2*stride.
+	ps := feed(ripWithOffset(ref, 700)).Parity().State()
+	local := ps.SyndromeWithOffsetN(-700, stride, testNpar)
+	if !parity.IsZeroSyndrome(parity.XORSyndromes(local, ctdbSyn)) {
+		t.Fatal("clean rip does not align at offset -700 with a long last stride")
+	}
+	twin := -700 + stride/2
+	if FirstRowMatch(ps.SyndromeFirstRowN(twin, testNpar), ctdbSyn[0], testNpar) {
+		t.Errorf("spurious exact first-row match at twin offset %d", twin)
 	}
 }

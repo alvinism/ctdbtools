@@ -265,7 +265,7 @@ func resolveOffset(proc *accuraterip.Processor, entry *network.CTDBEntry, ctdbSy
 	stride, laststride, strideCount, pregap16bit int) int {
 	if len(ctdbSyndrome) > 0 && proc.Parity() != nil {
 		ps := proc.Parity().State()
-		cands, exact := OffsetCandidates(ps, ctdbSyndrome[0], stride, entry.Npar, strideCount)
+		cands, firstExact, hasExact := OffsetCandidates(ps, ctdbSyndrome[0], stride, entry.Npar, strideCount)
 		rs := parity.NewRsDecode(entry.Npar)
 		for _, off := range cands {
 			localSyn := ps.SyndromeWithOffsetN(off, len(ctdbSyndrome), entry.Npar)
@@ -280,8 +280,8 @@ func resolveOffset(proc *accuraterip.Processor, entry *network.CTDBEntry, ctdbSy
 				return off
 			}
 		}
-		if exact {
-			return cands[0]
+		if hasExact && firstExact != 0 {
+			return firstExact
 		}
 		if proc.DiscCTDBCRC(0, stride, laststride) == entry.CRC32 {
 			return 0
