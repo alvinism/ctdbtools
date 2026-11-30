@@ -117,7 +117,9 @@ func repairCase(t *testing.T, stride, driveOffset, row0Errors int) {
 // Errors in row 0 at a non-zero offset: the previous repair offset search only
 // accepted an exact first-row match and fell back to offset 0.
 func TestOffsetRow0Errors(t *testing.T) {
-	for _, d := range []int{-6, 102} {
+	// d = 0 is a regression test: offset 0 was only accepted on an exact
+	// first-row match and never tested for a decodable one.
+	for _, d := range []int{0, -6, 102} {
 		repairCase(t, testStride, d, 1)
 		repairCase(t, testStride, d, 3)
 	}

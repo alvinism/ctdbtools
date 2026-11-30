@@ -43,15 +43,10 @@ func OffsetCandidates(ps *accuraterip.ParityState, ctdbRow0 []uint16, stride, np
 	sigma := make([]int, npar+1)
 	half := stride / 2
 
-	if row := ps.SyndromeFirstRowN(0, npar); row != nil && FirstRowMatch(row, ctdbRow0, npar) {
-		cands = append(cands, cand{0, 0})
-		firstExact, hasExact = 0, true
-	}
-
+	// Offset 0 is tested in the same loop as every other offset; only the
+	// firstExact fallback gives it priority (as the previous search did).
+	exactAt0 := false
 	for offset := 1 - half; offset < half; offset++ {
-		if offset == 0 {
-			continue
-		}
 		row := ps.SyndromeFirstRowN(offset, npar)
 		if row == nil {
 			continue
@@ -64,7 +59,9 @@ func OffsetCandidates(ps *accuraterip.ParityState, ctdbRow0 []uint16, stride, np
 		}
 		if nz == 0 {
 			cands = append(cands, cand{offset, 0})
-			if !hasExact {
+			if offset == 0 {
+				exactAt0 = true
+			} else if !hasExact {
 				firstExact, hasExact = offset, true
 			}
 			continue
@@ -80,6 +77,10 @@ func OffsetCandidates(ps *accuraterip.ParityState, ctdbRow0 []uint16, stride, np
 			continue
 		}
 		cands = append(cands, cand{offset, n})
+	}
+
+	if exactAt0 {
+		firstExact, hasExact = 0, true
 	}
 
 	abs := func(v int) int {
