@@ -3,6 +3,7 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"testing"
 )
@@ -285,4 +286,62 @@ func uint32SliceToBytes(s []uint32) []byte {
 		b[i*4+3] = byte(v >> 24)
 	}
 	return b
+}
+
+// TestSamplePipe checks NewSamplePipe delivers the source's samples in order
+// and surfaces a source error instead of a plain io.EOF.
+func TestSamplePipe(t *testing.T) {
+	src := make([]uint32, 100000)
+	for i := range src {
+		src[i] = uint32(i * 7)
+	}
+	boom := errors.New("decoder failed")
+	for _, failAt := range []int{-1, 70000} {
+		pos := 0
+		read := func(buf []uint32) (int, error) {
+			end := len(src)
+			if failAt >= 0 {
+				end = failAt
+			}
+			n := copy(buf, src[pos:end])
+			pos += n
+			if pos == end {
+				if failAt >= 0 {
+					return n, boom
+				}
+				return n, io.EOF
+			}
+			return n, nil
+		}
+		p := NewSamplePipe(context.Background(), read, 4096)
+		p.Start()
+		var got []uint32
+		buf := make([]uint32, 3000)
+		var err error
+		for {
+			var n int
+			n, err = p.Read(buf)
+			got = append(got, buf[:n]...)
+			if err != nil {
+				break
+			}
+		}
+		p.Close()
+		want := src
+		wantErr := io.EOF
+		if failAt >= 0 {
+			want, wantErr = src[:failAt], boom
+		}
+		if err != wantErr {
+			t.Errorf("failAt=%d: err = %v, want %v", failAt, err, wantErr)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("failAt=%d: got %d samples, want %d", failAt, len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("failAt=%d: sample %d = %d, want %d", failAt, i, got[i], want[i])
+			}
+		}
+	}
 }

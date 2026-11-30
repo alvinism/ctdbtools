@@ -83,6 +83,29 @@ func SetDebugFeed(enabled bool) {
 // trackIndex is 1-based audio track number; 0 is disc.
 // trackTotalSamples is the total number of samples in this track (needed for tail caching).
 // This mirrors the inner loop of CUETools AccurateRipVerify.CalculateCRCs.
+// rollingSlowOnly disables the run fast path (tests compare both paths).
+var rollingSlowOnly = false
+
+// uncachedRunEnd returns the end (exclusive, chunk index) of the run starting
+// at chunk index i in which FeedSamples caches nothing, or i if sample i is
+// cached. It mirrors the cache-offset rules in FeedSamples: head
+// (posInTrack < MaxOffset), tail (remaining <= MaxOffset) and the frame-450
+// window [445*588, 455*588].
+func (rt *RollingTables) uncachedRunEnd(trackPos, trackTotal, i, n int) int {
+	pos := trackPos + i
+	if pos < rt.MaxOffset || trackTotal-pos <= rt.MaxOffset || (pos >= 445*588 && pos <= 455*588) {
+		return i
+	}
+	end := n
+	if f := 445*588 - trackPos; f > i && f < end {
+		end = f
+	}
+	if t := trackTotal - rt.MaxOffset - trackPos; t > i && t < end {
+		end = t
+	}
+	return end
+}
+
 func (rt *RollingTables) FeedSamples(trackIndex int, samplesPerTrackPosition int, trackTotalSamples int, samples []uint32) {
 	// Initialize rolling CRC state for this track at current offset slot.
 	// CueTools uses crcTrack = currentTrack + (samplesDoneTrack == 0 && currentTrack > 0 ? -1 : 0)
@@ -105,7 +128,29 @@ func (rt *RollingTables) FeedSamples(trackIndex int, samplesPerTrackPosition int
 			trackIndex, samplesPerTrackPosition, len(samples), crcTrack, rt.MaxOffset, crc32, crcTrack, 2*rt.MaxOffset)
 	}
 
-	for i, sample := range samples {
+	for i := 0; i < len(samples); {
+		// Fast path: between cached positions a sample only advances the
+		// running sums and CRCs, so whole runs are processed at once (CRC32
+		// via the hardware-accelerated hash/crc32). Cached positions use the
+		// per-sample code below.
+		if !rollingSlowOnly {
+			if end := rt.uncachedRunEnd(samplesPerTrackPosition, trackTotalSamples, i, len(samples)); end > i {
+				run := samples[i:end]
+				pos := uint64(samplesPerTrackPosition + i)
+				for k, sample := range run {
+					crcsm += sample
+					val := uint64(sample) * (pos + uint64(k) + 1)
+					crcar += uint32(val)
+					crcv2 += uint32(val >> 32)
+				}
+				crc32 = hashes.UpdateSamples(crc32, run)
+				crcwn, crcnl = hashes.UpdateSamplesNonZero(crcwn, crcnl, run)
+				i = end
+				continue
+			}
+		}
+
+		sample := samples[i]
 		posInTrack := samplesPerTrackPosition + i
 		samplesRemaining := trackTotalSamples - posInTrack
 
@@ -160,6 +205,7 @@ func (rt *RollingTables) FeedSamples(trackIndex int, samplesPerTrackPosition int
 			crcwn = hashes.Update16(crcwn, hi)
 			crcnl++
 		}
+			i++
 	}
 
 	// Store final accumulated states

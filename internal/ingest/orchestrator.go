@@ -170,8 +170,17 @@ func ProcessCueSheetWithProgress(ctx context.Context, sheet CueSheet, opts Proce
 	}
 
 	// Split track mode: use MultiSourceReader
-	reader := NewMultiSourceReader(ctx, sheet.Sources, sheet.CueDir)
-	defer reader.Close()
+	msr := NewMultiSourceReader(ctx, sheet.Sources, sheet.CueDir)
+	defer msr.Close()
+	var reader sampleReader = msr
+	if opts.SeparateDecoding {
+		// Decode in a separate goroutine (like CueTools), as the single-file
+		// path does.
+		pipe := NewSamplePipe(ctx, msr.Read, 16384)
+		pipe.Start()
+		defer pipe.Close()
+		reader = pipe
+	}
 
 	// Use AudioLayout for CRC calculation (has audio-only lengths)
 	// while Layout is used for TOC/ID calculation

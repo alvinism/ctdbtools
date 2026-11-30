@@ -15,6 +15,57 @@ type Processor struct {
 	totalSamples int
 	// Peak amplitude tracking (per track, 0 = disc-wide)
 	peak []int32 // Max absolute sample value per track (0..AudioTracks)
+
+	// pw runs parity accumulation concurrently with the rolling CRCs (they
+	// share no state). Started on first Feed; every accessor that reads
+	// parity state calls syncParity first, so results are unchanged.
+	pw *parityWorker
+}
+
+type parityWorker struct {
+	jobs chan []uint32
+	free chan []uint32
+	done chan struct{}
+}
+
+// feedParity hands a copy of samples (callers reuse their buffers) to the
+// parity worker, starting it if needed.
+func (p *Processor) feedParity(samples []uint32) {
+	if p.pw == nil {
+		w := &parityWorker{
+			jobs: make(chan []uint32, 4),
+			free: make(chan []uint32, 6),
+			done: make(chan struct{}),
+		}
+		agg := p.parity
+		go func() {
+			defer close(w.done)
+			for b := range w.jobs {
+				agg.FeedSamples(b)
+				select {
+				case w.free <- b:
+				default:
+				}
+			}
+		}()
+		p.pw = w
+	}
+	var buf []uint32
+	select {
+	case buf = <-p.pw.free:
+	default:
+	}
+	p.pw.jobs <- append(buf[:0], samples...)
+}
+
+// syncParity waits until all fed samples have been added to the parity state
+// and stops the worker; a later Feed starts a new one.
+func (p *Processor) syncParity() {
+	if p.pw != nil {
+		close(p.pw.jobs)
+		<-p.pw.done
+		p.pw = nil
+	}
 }
 
 // NewProcessor builds a processor with the given stride/laststride and npar settings.
@@ -70,8 +121,8 @@ func (p *Processor) parityLastStride() int {
 // Feed consumes PCM stereo samples for the current track.
 func (p *Processor) Feed(samples []uint32) {
 	p.rolling.FeedSamples(p.currentTrack, p.trackSamples, p.totalSamples, samples)
-	if p.parity != nil {
-		p.parity.FeedSamples(samples)
+	if p.parity != nil && len(samples) > 0 {
+		p.feedParity(samples)
 	}
 	// Track peak amplitude
 	for _, s := range samples {
@@ -119,6 +170,7 @@ func (p *Processor) Syndrome() [][]uint16 {
 	if p.parity == nil {
 		return nil
 	}
+	p.syncParity()
 	return p.parity.Syndrome()
 }
 
@@ -127,6 +179,7 @@ func (p *Processor) TailSyndrome() [][]uint16 {
 	if p.parity == nil {
 		return nil
 	}
+	p.syncParity()
 	return p.parity.TailSyndrome()
 }
 
@@ -140,11 +193,13 @@ func (p *Processor) OffsetSyndrome(offset int, strides int) [][]uint16 {
 	if p.parity == nil {
 		return nil
 	}
+	p.syncParity()
 	return p.parity.SyndromeWithOffset(offset, strides)
 }
 
 // Parity returns the underlying parity aggregator (may be nil if calcParity was false).
 func (p *Processor) Parity() *ParityAggregator {
+	p.syncParity()
 	return p.parity
 }
 
