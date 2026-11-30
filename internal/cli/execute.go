@@ -11,15 +11,17 @@ import (
 
 	"ctdbtools/internal/audio"
 	"ctdbtools/internal/ingest"
+	"ctdbtools/internal/version"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
 
 var rootCmd = &cobra.Command{
-	Use:   "ctdbtools",
-	Short: "CUETools database tools",
-	Long:  `A tool that replicates CUETools verify/repair functionality for CD ripping verification.`,
+	Use:     "ctdbtools",
+	Short:   "CUETools database tools",
+	Long:    `A tool that replicates CUETools verify/repair functionality for CD ripping verification.`,
+	Version: version.Version,
 }
 
 var verifyCmd = &cobra.Command{
