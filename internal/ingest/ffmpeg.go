@@ -3,11 +3,13 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // CheckDependencies verifies that required external tools (ffmpeg, ffprobe) are available.
@@ -46,19 +48,30 @@ func PCMStream(ctx context.Context, input string) (io.ReadCloser, *exec.Cmd, err
 	return stdout, cmd, nil
 }
 
+// pcmBytePool holds scratch byte buffers for PCMChunk. Allocating a fresh
+// buffer per call (64 KiB for a 16384-sample chunk) forced a large-object
+// allocation and zeroing on every read, which dominated decode-side CPU time.
+var pcmBytePool = sync.Pool{New: func() any { b := make([]byte, 0, 16384*4); return &b }}
+
 // PCMChunk reads little-endian stereo samples from reader into a uint32 slice (L low16 | R high16).
 // count is number of stereo samples to read.
 func PCMChunk(r io.Reader, buf []uint32) (int, error) {
-	byteBuf := make([]byte, len(buf)*4)
+	bp := pcmBytePool.Get().(*[]byte)
+	defer pcmBytePool.Put(bp)
+	if cap(*bp) < len(buf)*4 {
+		*bp = make([]byte, len(buf)*4)
+	}
+	byteBuf := (*bp)[:len(buf)*4]
+
 	n, err := io.ReadFull(r, byteBuf)
 	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
 		return 0, err
 	}
 	samples := n / 4
+	// Each stereo sample is 4 little-endian bytes L0 L1 R0 R1, which read as a
+	// little-endian uint32 is exactly L | R<<16.
 	for i := 0; i < samples; i++ {
-		lo := uint32(byteBuf[i*4]) | uint32(byteBuf[i*4+1])<<8
-		hi := uint32(byteBuf[i*4+2]) | uint32(byteBuf[i*4+3])<<8
-		buf[i] = lo | hi<<16
+		buf[i] = binary.LittleEndian.Uint32(byteBuf[i*4:])
 	}
 	if err == io.ErrUnexpectedEOF || err == io.EOF {
 		return samples, io.EOF

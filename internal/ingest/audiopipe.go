@@ -27,6 +27,9 @@ type AudioPipe struct {
 
 	// Channel for passing buffers from reader to consumer
 	bufCh chan audioBuffer
+	// Buffers the consumer has finished with, reused by the reader
+	free chan []uint32
+	size int
 
 	// Current buffer being consumed
 	current    audioBuffer
@@ -44,6 +47,8 @@ func NewAudioPipe(ctx context.Context, reader io.ReadCloser, bufferSize int) *Au
 	p := &AudioPipe{
 		reader: reader,
 		bufCh:  make(chan audioBuffer, 2), // Allow 2 buffers in flight
+		free:   make(chan []uint32, 4),
+		size:   bufferSize,
 		ctx:    pipeCtx,
 		cancel: cancel,
 		done:   make(chan struct{}),
@@ -61,7 +66,10 @@ func (p *AudioPipe) readLoop() {
 	defer close(p.done)
 	defer close(p.bufCh)
 
-	bufferSize := 16384
+	bufferSize := p.size
+	if bufferSize <= 0 {
+		bufferSize = 16384
+	}
 	for {
 		// Check for cancellation
 		select {
@@ -70,10 +78,14 @@ func (p *AudioPipe) readLoop() {
 		default:
 		}
 
-		// Allocate a fresh buffer for each read
-		buf := audioBuffer{
-			samples: make([]uint32, bufferSize),
+		// Reuse a buffer the consumer has finished with, if any
+		var samples []uint32
+		select {
+		case samples = <-p.free:
+		default:
+			samples = make([]uint32, bufferSize)
 		}
+		buf := audioBuffer{samples: samples}
 
 		// Read samples
 		n, err := PCMChunk(p.reader, buf.samples)
@@ -111,6 +123,13 @@ func (p *AudioPipe) Read(buf []uint32) (int, error) {
 		if !ok {
 			// Channel closed
 			return 0, io.EOF
+		}
+		// The previous buffer is fully consumed; hand it back for reuse.
+		if p.current.samples != nil {
+			select {
+			case p.free <- p.current.samples:
+			default:
+			}
 		}
 		p.current = next
 		p.currentPos = 0
