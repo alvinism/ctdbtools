@@ -46,12 +46,16 @@ type TrackRepairResult struct {
 // RepairCandidate represents a CTDB entry that can be used for repair.
 type RepairCandidate struct {
 	Entry          *network.CTDBEntry
-	Index          int
+	Index          int // position in the CTDB response entries
+	Number         int // 1-based position in the candidate list shown to the user
 	Offset         int
-	ErrorCount     int
+	ErrorCount     int // -1 when the entry could not be analysed or repaired
 	ErrorPositions string
 	CanRepair      bool
 	TrackErrors    []int
+	Reason         string // why CanRepair is false (shown to the user)
+	DiffRows       int    // parity rows whose syndrome differs from CTDB
+	TotalRows      int    // parity rows compared
 }
 
 // OutputFiles contains paths to generated output files.

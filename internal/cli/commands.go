@@ -755,6 +755,10 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 		return offset
 	}
 
+	// Confidence of parity entries whose differences the RS decoder could not
+	// locate at any offset (too many errors to repair).
+	unlocatableConfidence := 0
+
 	// Track best match for displaying detected offset
 	var bestOffset int
 	var bestConfidence int
@@ -956,6 +960,8 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 						}
 					}
 					entryProcessed = true
+				} else {
+					unlocatableConfidence += entry.Confidence
 				}
 			}
 		}
@@ -1035,6 +1041,7 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 	}
 
 	// Display per-track CTDB verification status (CueTools format)
+	anyNoMatch := false
 	fmt.Println("Track | CTDB Status")
 	for track := 1; track <= layout.AudioTracks; track++ {
 		matches := trackMatches[track-1]
@@ -1054,6 +1061,7 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 				errInfo.confidence, totalConfidence, errInfo.errorCount, errInfo.positions)
 		} else if totalConfidence > 0 {
 			status = fmt.Sprintf("(0/%d) No match", totalConfidence)
+			anyNoMatch = true
 		} else {
 			status = "No entries to compare"
 		}
@@ -1068,6 +1076,10 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 		fmt.Println()
 	} else if totalConfidence > 0 {
 		fmt.Println("Disc CRC: No match")
+	}
+	if anyNoMatch && unlocatableConfidence > 0 {
+		fmt.Printf("Note: tracks marked \"No match\" differ from CTDB (%d/%d) too much for parity to locate; they cannot be repaired.\n",
+			unlocatableConfidence, totalConfidence)
 	}
 
 	// Display entry details in verbose mode
@@ -1390,6 +1402,19 @@ func probeSplitTrackDurations(ctx context.Context, sheet *ingest.CueSheet) error
 			return fmt.Errorf("failed to probe sample count of %s: %w", audioPath, err)
 		}
 		fileSamples[i] = samples
+
+		// Split-track rips should be whole CD frames. If not (e.g. a ripper
+		// dropped the last few samples), the layout rounds to whole frames;
+		// say so, as CUETools does, since it changes the TOC and track CRC.
+		if diff := int64(frames)*588 - samples; diff != 0 {
+			what := "short of"
+			n := diff
+			if diff < 0 {
+				what, n = "beyond", -diff
+			}
+			fmt.Printf("Note: %s is not CD-frame aligned (%d samples %s %d frames); treating it as %d frames.\n",
+				filepath.Base(audioPath), n, what, frames, frames)
+		}
 	}
 
 	// For CRC calculation, use FULL FILE durations (including embedded pregaps)
@@ -1741,56 +1766,61 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 		return fmt.Errorf("no CTDB entries found")
 	}
 
+	for i, c := range candidates {
+		c.Number = i + 1
+	}
+
 	fmt.Printf("Found %d CTDB entries:\n\n", len(candidates))
 
 	// Display candidates
 	fmt.Println("  #  Confidence  Errors  Error Positions")
-	for i, c := range candidates {
+	for _, c := range candidates {
 		errStr := "0"
-		if c.ErrorCount > 0 {
-			errStr = fmt.Sprintf("%d", c.ErrorCount)
-		} else if c.ErrorCount < 0 {
-			errStr = "?"
-		}
-
 		positions := c.ErrorPositions
+		switch {
+		case !c.CanRepair:
+			errStr = "-"
+			positions = "not repairable: " + c.UnrepairableReason()
+		case c.ErrorCount > 0:
+			errStr = fmt.Sprintf("%d", c.ErrorCount)
+		}
 		if positions == "" {
 			positions = "(no errors)"
 		}
 
-		fmt.Printf("  %d  %-10d  %-6s  %s\n", i+1, c.Entry.Confidence, errStr, positions)
+		fmt.Printf("  %d  %-10d  %-6s  %s\n", c.Number, c.Entry.Confidence, errStr, positions)
 	}
 	fmt.Println()
+
+	// Which tracks already match each CTDB entry (including entries without
+	// parity). Used to avoid "repairing" tracks that a higher-confidence entry
+	// says are already correct.
+	var trackMatches []repair.EntryTrackMatch
+	for i := range resp.Entries {
+		e := &resp.Entries[i]
+		hint := repair.HintOffset(proc, e, i, layout, candidates)
+		trackMatches = append(trackMatches, repair.MatchEntryTracks(proc, e, layout, hint))
+	}
 
 	// Select candidate
 	var selected *repair.RepairCandidate
 	if opts.Auto {
-		// Auto-select: prefer no errors, then highest confidence
-		for _, c := range candidates {
-			if c.ErrorCount == 0 {
-				selected = c
-				break
-			}
+		var err error
+		selected, err = repair.SelectAuto(candidates, trackMatches)
+		if err != nil {
+			return err
 		}
-		if selected == nil {
-			// No perfect match, select first correctable entry
-			for _, c := range candidates {
-				if c.CanRepair {
-					selected = c
-					break
-				}
-			}
-		}
-		if selected != nil {
-			fmt.Printf("Auto-selected entry #%d (confidence %d)\n", selected.Index+1, selected.Entry.Confidence)
-		}
+		fmt.Printf("Auto-selected entry #%d (confidence %d)\n", selected.Number, selected.Entry.Confidence)
 	} else {
 		// Interactive selection
 		selected = selectRepairCandidate(candidates)
-	}
-
-	if selected == nil {
-		return fmt.Errorf("no suitable entry selected")
+		if selected == nil {
+			return fmt.Errorf("no suitable entry selected")
+		}
+		if conflicts := repair.ConflictingTracks(selected, trackMatches); len(conflicts) > 0 {
+			fmt.Printf("WARNING: entry #%d will modify track(s) %v, which already match a higher-confidence CTDB entry.\n",
+				selected.Number, conflicts)
+		}
 	}
 
 	// Check if repair is needed
@@ -1800,7 +1830,7 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 	}
 
 	if !selected.CanRepair {
-		return fmt.Errorf("errors cannot be corrected (too many errors per stride row)")
+		return fmt.Errorf("entry #%d cannot be used for repair: %s", selected.Number, selected.UnrepairableReason())
 	}
 
 	// Get parity data for selected entry (already fetched in parallel)
@@ -1811,7 +1841,7 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 
 	// Execute repair
 	fmt.Printf("\nRepairing %d errors using entry #%d (confidence %d)...\n\n",
-		selected.ErrorCount, selected.Index+1, selected.Entry.Confidence)
+		selected.ErrorCount, selected.Number, selected.Entry.Confidence)
 
 	// Determine input path for repair
 	inputPath := opts.CuePath
