@@ -24,10 +24,10 @@ func NewParityAggregator(stride, lastStride, npar, pregap, finalSampleCount int)
 	var tail *ParityState
 	if lastStride != stride {
 		tail = NewParityState(lastStride, npar, pregap, finalSampleCount)
-		tail.LastStride = lastStride
+		tail.setLastStride(lastStride)
 	}
 	state := NewParityState(stride, npar, pregap, finalSampleCount)
-	state.LastStride = lastStride
+	state.setLastStride(lastStride)
 	return &ParityAggregator{
 		stride:     stride,
 		lastStride: lastStride,

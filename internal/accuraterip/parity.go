@@ -56,6 +56,19 @@ func NewParityState(stride, npar, pregap, finalSampleCount int) *ParityState {
 	return ps
 }
 
+// setLastStride sets the last-stride length and sizes the lead-out buffer to
+// hold stride+laststride words, as CUETools does (AccurateRip.cs:
+// leadout_len = Math.Max(4096*4, stride + laststride)). SyndromeWithOffset
+// reads leadOut[LastStride+Stride-part-1]; with a smaller buffer those words
+// were never stored and the correction was silently skipped. Must be called
+// before any samples are added.
+func (ps *ParityState) setLastStride(lastStride int) {
+	ps.LastStride = lastStride
+	if need := maxInt(4096*4, ps.Stride+lastStride); len(ps.leadOut) < need {
+		ps.leadOut = make([]uint16, need)
+	}
+}
+
 // AddSamples updates parity buffer with a chunk of samples.
 // This mirrors CueTools AccurateRipVerify.Write and CalculateCRCs.
 //
