@@ -388,10 +388,12 @@ func (r *RsDecode) DetectErrorsWithOffset(localSyn, ctdbSyn [][]uint16, stride, 
 			gfPos := r.galois.toPos(stridecount, pos)
 			samplePos := gfPos*stride + part2
 
-			// CueTools: int erroffi = stride + pos + pregap * 2 - actualOffset * 2;
-			// Note: pregap here is already in 16-bit samples if passed correctly,
-			// but CueTools uses pregap in stereo samples and multiplies by 2
-			erroffi := stride + samplePos + pregap - actualOffset*2
+			// Un-rotate the syndrome-row (part2) coordinate back to the input
+			// stream by the detected drive offset (+actualOffset*2), then add the
+			// lead-in stride and pregap. This must match CalculateCorrections so
+			// that detected positions and applied corrections agree. At offset 0
+			// the offset term vanishes. (pregap is in 16-bit samples here.)
+			erroffi := stride + samplePos + pregap + actualOffset*2
 
 			if erroffi >= 0 {
 				allPositions = append(allPositions, erroffi)
@@ -891,9 +893,15 @@ func (r *RsDecode) CalculateCorrections(localSyn, ctdbSyn [][]uint16, stride, st
 			gfPos := r.galois.toPos(stridecount, pos)
 			samplePos := gfPos*stride + part2
 
-			// Apply offset and pregap adjustment (CueTools CDRepair.cs:212-213)
-			// erroffi = stride + pos + pregap * 2 - actualOffset * 2
-			erroffi := stride + samplePos + pregap - actualOffset*2
+			// Un-rotate the syndrome-row (part2) coordinate back to the input
+			// stream by the detected drive offset, then add the lead-in stride
+			// and pregap. The offset term is +actualOffset*2: our local syndrome
+			// was aligned to the CTDB reference in the rotated (part2) space, so
+			// correction positions must be rotated back by the same amount to land
+			// on the true input samples. Absolute addition here carries a
+			// stride-boundary wrap into gfPos automatically.
+			// (At offset 0 this reduces to the previously-correct formula.)
+			erroffi := stride + samplePos + pregap + actualOffset*2
 
 			if erroffi >= 0 && magnitudes[i] != 0 {
 				corrections = append(corrections, ErrorCorrection{
