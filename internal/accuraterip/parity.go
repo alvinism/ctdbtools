@@ -1,8 +1,17 @@
 package accuraterip
 
 import (
+	"unsafe"
+
 	"ctdbtools/internal/parity"
 )
+
+// littleEndian reports whether uint16 lanes within a uint64 are in
+// little-endian order, which the 64-bit syndromeCalc path relies on.
+var littleEndian = func() bool {
+	x := uint16(1)
+	return *(*byte)(unsafe.Pointer(&x)) == 1
+}()
 
 // ParityState holds parity buffers and encode tables for stride-based parity generation.
 // This mirrors CueTools AccurateRipVerify parity tracking.
@@ -37,7 +46,7 @@ func NewParityState(stride, npar, pregap, finalSampleCount int) *ParityState {
 	dataSamples := finalSampleCount - pregap*588
 	strideCount := 1
 	if stride > 0 && dataSamples > 0 {
-		strideCount = (dataSamples * 2) / stride - 2
+		strideCount = (dataSamples*2)/stride - 2
 	}
 
 	ps := &ParityState{
@@ -81,7 +90,50 @@ func (ps *ParityState) setLastStride(lastStride int) {
 //   - Lead-in: index = currentSample*2 + wordOffset
 //   - Lead-out: index = (finalSampleCount - sampleCount)*2 - wordOffset - 1
 func (ps *ParityState) AddSamples(samples []uint32) {
-	for _, s := range samples {
+	// Fast path: away from the lead-in and lead-out buffers, a sample only
+	// feeds parity, and whether it does is a simple range check on
+	// currentSample. These bounds are exact for the conditions below (stride,
+	// laststride and both buffer lengths are even):
+	//   lead-in written   iff 0 <= currentSample < len(leadIn)/2
+	//   lead-out written  iff (finalSampleCount-sampleCount)*2 < len(leadOut)+2
+	//   parity            iff stride/2 <= currentSample < (strideCount+1)*stride/2
+	pregapSamples := ps.pregap * 588
+	leadInEnd := len(ps.leadIn) / 2
+	fastEnd := ps.finalSampleCount - (len(ps.leadOut)+2)/2 + 1 // sampleCount < fastEnd: no lead-out writes
+	parStart := ps.Stride / 2
+	parEnd := (ps.strideCount + 1) * ps.Stride / 2
+	canFast := ps.Stride > 0 && ps.Stride%2 == 0 && len(ps.leadOut)%2 == 0
+
+	for i := 0; i < len(samples); {
+		cs := ps.sampleCount - pregapSamples
+		if canFast && cs >= leadInEnd && ps.sampleCount < fastEnd {
+			n := min(len(samples)-i, fastEnd-ps.sampleCount)
+			a := max(0, parStart-cs)
+			b := min(n, parEnd-cs)
+			if a < b {
+				part := ((cs + a) * 2) % ps.Stride // even, so part+1 < stride
+				for _, s := range samples[i+a : i+b] {
+					ps.syndromeCalc(part, uint16(s&0xffff))
+					ps.syndromeCalc(part+1, uint16(s>>16))
+					part += 2
+					if part >= ps.Stride {
+						part -= ps.Stride
+					}
+				}
+			}
+			ps.sampleCount += n
+			i += n
+			continue
+		}
+		ps.addSampleSlow(samples[i])
+		i++
+	}
+}
+
+// addSampleSlow is the general per-sample update, including the lead-in and
+// lead-out buffers (CueTools AccurateRipVerify.Write / CalculateCRCs).
+func (ps *ParityState) addSampleSlow(s uint32) {
+	{
 		// CueTools: currentSample = _sampleCount - 588 * TOC.Pregap
 		currentSample := ps.sampleCount - ps.pregap*588
 
@@ -170,6 +222,21 @@ func flattenEncodeTable(tab [][][]uint16, npar int) []uint16 {
 // through polynomial division in GF(2^16).
 func (ps *ParityState) syndromeCalc(part int, sample uint16) {
 	n := ps.MaxNpar
+	if n == 16 && littleEndian {
+		// Same update as the loop below, on four 64-bit words per row as in
+		// CUETools SyndromeCalc16: shifting the row left by one uint16 is a
+		// 16-bit right shift of each little-endian word plus the low lane of
+		// the next word.
+		w := (*[4]uint64)(unsafe.Pointer(&ps.Parity[part*16]))
+		v := uint16(w[0]) ^ sample
+		lo := (*[4]uint64)(unsafe.Pointer(&ps.enc[int(v&0xff)*32]))
+		hi := (*[4]uint64)(unsafe.Pointer(&ps.enc[int(v>>8)*32+16]))
+		w[0] = (w[0]>>16 | w[1]<<48) ^ lo[0] ^ hi[0]
+		w[1] = (w[1]>>16 | w[2]<<48) ^ lo[1] ^ hi[1]
+		w[2] = (w[2]>>16 | w[3]<<48) ^ lo[2] ^ hi[2]
+		w[3] = w[3]>>16 ^ lo[3] ^ hi[3]
+		return
+	}
 	switch n {
 	case 16:
 		wr := (*[16]uint16)(ps.Parity[part*16:])
@@ -293,8 +360,9 @@ func (ps *ParityState) SyndromeFirstRowN(offset, npar int) []uint16 {
 // - Negative offset: Include samples from lead-in, exclude from lead-out
 //
 // The adjustment uses Galois field arithmetic to "rotate" the syndrome:
-//   synI = g.MulExp(synI, i)  // multiply by α^i
-//   synI ^= leadOut[...] ^ g.MulExp(leadIn[...], (i*strideCount)%max)
+//
+//	synI = g.MulExp(synI, i)  // multiply by α^i
+//	synI ^= leadOut[...] ^ g.MulExp(leadIn[...], (i*strideCount)%max)
 //
 // This allows comparing syndromes computed at different offsets without
 // reprocessing the entire audio file.
