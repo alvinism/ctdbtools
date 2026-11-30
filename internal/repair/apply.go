@@ -6,7 +6,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"ctdbtools/internal/audio"
 	"ctdbtools/internal/ingest"
@@ -267,7 +269,7 @@ func applyCorrectionsCachedSplitTrack(
 	opts RepairOptions,
 	albumMetadata *audio.Metadata,
 ) ([]string, error) {
-	reader := cache.Reader()
+	samples := cache.Samples()
 
 	// Determine output format extension
 	format := opts.Format
@@ -292,17 +294,23 @@ func applyCorrectionsCachedSplitTrack(
 		}
 	}
 
-	buf := make([]uint32, 16384)
-	corrIdx := 0
-	globalSampleIdx := 0 // Global stereo sample index
-	lastReportedSample := 0
-
-	// Process each track
+	// Plan each track: sample range, its corrections (sorted by position,
+	// 16-bit word index) and metadata. Tracks are independent once planned,
+	// so they are encoded concurrently: the FLAC encoder is single-threaded
+	// and dominated repair time when tracks were written one by one. Output
+	// files are identical to writing them sequentially.
+	type trackJob struct {
+		num        int
+		start, end int // stereo sample range [start, end) wanted
+		have       int // samples available in the cache (<= end)
+		corr       []parity.ErrorCorrection
+		meta       *audio.Metadata
+	}
+	jobs := make([]trackJob, layout.AudioTracks)
+	start, ci := 0, 0
 	for trackNum := 1; trackNum <= layout.AudioTracks; trackNum++ {
-		// Get metadata for this specific track
-		var trackMeta *audio.Metadata
 		trackIdx := trackNum - 1
-
+		var trackMeta *audio.Metadata
 		if trackIdx < len(opts.PerTrackMetadata) && opts.PerTrackMetadata[trackIdx] != nil {
 			// Use per-track metadata from source file
 			trackMeta = opts.PerTrackMetadata[trackIdx].Clone()
@@ -310,111 +318,132 @@ func applyCorrectionsCachedSplitTrack(
 			// Fall back to album metadata
 			trackMeta = albumMetadata.Clone()
 		}
-
 		// Always ensure track number is set
 		if trackMeta != nil {
 			trackMeta.Set("TRACKNUMBER", fmt.Sprintf("%d", trackNum))
 			trackMeta.Set("TOTALTRACKS", fmt.Sprintf("%d", layout.AudioTracks))
 		}
 
-		// Create writer for this track
-		writer, err := createWriterWithMetadata(audioPaths[trackNum-1], opts, trackMeta)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create audio file for track %d: %w", trackNum, err)
+		end := start + layout.TrackLengthFrames(trackNum)*588
+		cj := ci
+		for cj < len(corrections) && corrections[cj].Position < end*2 {
+			cj++
 		}
-
-		// Calculate samples for this track
-		trackLengthSamples := layout.TrackLengthFrames(trackNum) * 588
-		trackEndSample := globalSampleIdx + trackLengthSamples
-
-		if reporter != nil {
-			reporter.ForceUpdate(int64(globalSampleIdx), trackNum,
-				fmt.Sprintf("Writing track %d/%d...", trackNum, layout.AudioTracks))
+		jobs[trackIdx] = trackJob{
+			num: trackNum, start: start, end: end, have: min(end, len(samples)),
+			corr: corrections[ci:cj], meta: trackMeta,
 		}
+		start, ci = end, cj
+	}
 
-		// Read and write samples for this track
-		samplesWritten := 0
-		for samplesWritten < trackLengthSamples {
-			select {
-			case <-ctx.Done():
-				writer.Close()
-				return nil, ctx.Err()
-			default:
+	var (
+		wg        sync.WaitGroup
+		errs      = make([]error, len(jobs))
+		applied   = make([]int, len(jobs)) // corrections applied per track
+		doneMu    sync.Mutex
+		doneCount int
+	)
+	sem := make(chan struct{}, max(1, min(runtime.NumCPU(), len(jobs))))
+	for i := range jobs {
+		wg.Add(1)
+		go func(j *trackJob, i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			applied[i], errs[i] = writeTrack(ctx, samples, j.start, j.have, j.corr, audioPaths[i], opts, j.meta)
+			if errs[i] == nil && reporter != nil {
+				doneMu.Lock()
+				doneCount++
+				reporter.ForceUpdate(int64(j.end), j.num,
+					fmt.Sprintf("Wrote track %d (%d/%d)...", j.num, doneCount, len(jobs)))
+				doneMu.Unlock()
 			}
+		}(&jobs[i], i)
+	}
+	wg.Wait()
 
-			// Calculate how many samples to read
-			remaining := trackLengthSamples - samplesWritten
-			toRead := len(buf)
-			if toRead > remaining {
-				toRead = remaining
-			}
-
-			n, err := reader.Read(buf[:toRead])
-			if n == 0 && err != nil {
-				writer.Close()
-				if err == io.EOF {
-					break
-				}
-				return nil, fmt.Errorf("read error on track %d: %w", trackNum, err)
-			}
-
-			// Apply corrections to buffer in-place
-			for i := 0; i < n; i++ {
-				samplePos := globalSampleIdx + i
-				// Check if left channel needs correction (16-bit sample index)
-				leftIdx := samplePos * 2
-				if corrIdx < len(corrections) && corrections[corrIdx].Position == leftIdx {
-					left := uint16(buf[i] & 0xFFFF)
-					left ^= corrections[corrIdx].Magnitude
-					buf[i] = uint32(left) | (buf[i] & 0xFFFF0000)
-					corrIdx++
-				}
-
-				// Check if right channel needs correction (16-bit sample index + 1)
-				rightIdx := samplePos*2 + 1
-				if corrIdx < len(corrections) && corrections[corrIdx].Position == rightIdx {
-					right := uint16(buf[i] >> 16)
-					right ^= corrections[corrIdx].Magnitude
-					buf[i] = (buf[i] & 0x0000FFFF) | uint32(right)<<16
-					corrIdx++
-				}
-			}
-
-			// Write to track file
-			if err := writer.WriteSamples(buf[:n]); err != nil {
-				writer.Close()
-				return nil, fmt.Errorf("failed to write samples for track %d: %w", trackNum, err)
-			}
-
-			globalSampleIdx += n
-			samplesWritten += n
-
-			// Report progress
-			if reporter != nil && globalSampleIdx-lastReportedSample >= 100000 {
-				reporter.Update(int64(globalSampleIdx), trackNum, "Applying corrections...")
-				lastReportedSample = globalSampleIdx
-			}
-
-			if err == io.EOF {
-				break
-			}
+	for i, j := range jobs {
+		if errs[i] != nil {
+			return nil, fmt.Errorf("track %d: %w", j.num, errs[i])
 		}
-
-		writer.Close()
-
-		// Verify we wrote enough samples
-		if samplesWritten < trackLengthSamples && globalSampleIdx < trackEndSample {
-			return nil, fmt.Errorf("incomplete track %d: wrote %d samples, expected %d", trackNum, samplesWritten, trackLengthSamples)
+		if j.have < j.end {
+			return nil, fmt.Errorf("incomplete track %d: wrote %d samples, expected %d", j.num, j.have-j.start, j.end-j.start)
 		}
 	}
 
 	// Verify all corrections were applied
-	if corrIdx < len(corrections) {
+	total := 0
+	for i := range jobs {
+		total += applied[i]
+	}
+	if total < len(corrections) {
+		written := jobs[len(jobs)-1].have
+		next := corrections[len(corrections)-1].Position
+		for i, j := range jobs {
+			if applied[i] < len(j.corr) {
+				next = j.corr[applied[i]].Position
+				break
+			}
+		}
+		if total == ci { // every in-range correction applied: the rest lie beyond the audio
+			next = corrections[ci].Position
+		}
 		return nil, fmt.Errorf("not all corrections were applied: %d remaining (last applied at position %d, next needed at %d)",
-			len(corrections)-corrIdx, globalSampleIdx*2, corrections[corrIdx].Position)
+			len(corrections)-total, written*2, next)
 	}
 
 	return audioPaths, nil
+}
+
+// writeTrack writes samples[start:end] with corrections (sorted, positions in
+// 16-bit words relative to the disc) applied to a new audio file. It returns
+// how many corrections were applied; a correction is applied only when the
+// stream reaches exactly its position, as in the sequential writer.
+func writeTrack(ctx context.Context, samples []uint32, start, end int, corrections []parity.ErrorCorrection,
+	path string, opts RepairOptions, meta *audio.Metadata) (int, error) {
+	writer, err := createWriterWithMetadata(path, opts, meta)
+	if err != nil {
+		return 0, fmt.Errorf("failed to create audio file: %w", err)
+	}
+
+	buf := make([]uint32, 16384)
+	corrIdx := 0
+	for pos := start; pos < end; {
+		select {
+		case <-ctx.Done():
+			writer.Close()
+			return corrIdx, ctx.Err()
+		default:
+		}
+		n := copy(buf, samples[pos:end])
+
+		// Apply corrections to buffer in-place
+		for i := 0; i < n; i++ {
+			samplePos := pos + i
+			// Check if left channel needs correction (16-bit sample index)
+			if corrIdx < len(corrections) && corrections[corrIdx].Position == samplePos*2 {
+				left := uint16(buf[i]&0xFFFF) ^ corrections[corrIdx].Magnitude
+				buf[i] = uint32(left) | (buf[i] & 0xFFFF0000)
+				corrIdx++
+			}
+			// Check if right channel needs correction (16-bit sample index + 1)
+			if corrIdx < len(corrections) && corrections[corrIdx].Position == samplePos*2+1 {
+				right := uint16(buf[i]>>16) ^ corrections[corrIdx].Magnitude
+				buf[i] = (buf[i] & 0x0000FFFF) | uint32(right)<<16
+				corrIdx++
+			}
+		}
+
+		if err := writer.WriteSamples(buf[:n]); err != nil {
+			writer.Close()
+			return corrIdx, fmt.Errorf("failed to write samples: %w", err)
+		}
+		pos += n
+	}
+	if err := writer.Close(); err != nil {
+		return corrIdx, fmt.Errorf("failed to finish audio file: %w", err)
+	}
+	return corrIdx, nil
 }
 
 // createWriterWithMetadata creates an AudioWriter with specified metadata.
