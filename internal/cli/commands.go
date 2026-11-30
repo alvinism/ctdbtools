@@ -1281,6 +1281,18 @@ func probeSplitTrackDurations(ctx context.Context, sheet *ingest.CueSheet) error
 		return nil
 	}
 
+	// Reject non-CD audio before probing: frame alignment and durations are
+	// only meaningful at 44.1 kHz (this is the same check Verify/Repair run
+	// later, done early so no misleading alignment notices are printed).
+	if first := sheet.Sources[0].FilePath; first != "" {
+		if sheet.CueDir != "" {
+			first = sheet.CueDir + "/" + first
+		}
+		if err := ingest.ValidateCDFormat(ctx, first); err != nil {
+			return err
+		}
+	}
+
 	// Probe all file durations first
 	fileDurations := make([]int, len(sheet.Sources))
 	fileSamples := make([]int64, len(sheet.Sources))
