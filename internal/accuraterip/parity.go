@@ -9,9 +9,14 @@ import (
 type ParityState struct {
 	Stride     int
 	LastStride int
-	ParityBuf  []byte
-	EncodeTab  [][][]uint16
-	MaxNpar    int
+	// Parity holds stride rows of MaxNpar GF(2^16) parity words (row-major).
+	// CUETools stores the same data as a byte buffer of little-endian words.
+	Parity  []uint16
+	MaxNpar int
+
+	// enc is the encode table flattened to [byte][lo/hi][MaxNpar]:
+	// enc[(b*2+k)*MaxNpar+j] == parity.Galois16.MakeEncodeTable(MaxNpar)[b][k][j].
+	enc []uint16
 
 	leadIn      []uint16
 	leadOut     []uint16
@@ -39,8 +44,8 @@ func NewParityState(stride, npar, pregap, finalSampleCount int) *ParityState {
 		Stride:           stride,
 		LastStride:       stride,
 		MaxNpar:          npar,
-		ParityBuf:        make([]byte, stride*npar*2),
-		EncodeTab:        parity.Galois16.MakeEncodeTable(npar),
+		Parity:           make([]uint16, stride*npar),
+		enc:              flattenEncodeTable(parity.Galois16.MakeEncodeTable(npar), npar),
 		leadIn:           make([]uint16, maxInt(4096*4, stride*2)),
 		leadOut:          make([]uint16, maxInt(4096*4, stride+stride)),
 		strideCount:      strideCount,
@@ -127,6 +132,18 @@ func (ps *ParityState) AddSamples(samples []uint32) {
 	}
 }
 
+// flattenEncodeTable lays out tab[b][k][j] contiguously for cache-friendly,
+// bounds-check-free access in syndromeCalc.
+func flattenEncodeTable(tab [][][]uint16, npar int) []uint16 {
+	out := make([]uint16, 256*2*npar)
+	for b := 0; b < 256; b++ {
+		for k := 0; k < 2; k++ {
+			copy(out[(b*2+k)*npar:], tab[b][k][:npar])
+		}
+	}
+	return out
+}
+
 // syndromeCalc performs LFSR-style Reed-Solomon parity accumulation.
 // This mirrors CueTools AccurateRip.cs SyndromeCalc8/SyndromeCalc16.
 //
@@ -139,38 +156,36 @@ func (ps *ParityState) AddSamples(samples []uint32) {
 // This is systematic RS encoding where each sample contributes to the syndrome
 // through polynomial division in GF(2^16).
 func (ps *ParityState) syndromeCalc(part int, sample uint16) {
-	base := part * ps.MaxNpar * 2
-
-	// Get first parity word and XOR with input sample
-	// CueTools: ushort wrlo = (ushort)(wr[0] ^ lo);
-	wr0 := uint16(ps.ParityBuf[base]) | uint16(ps.ParityBuf[base+1])<<8
-	wrlo := wr0 ^ sample
-
-	// Lookup encode table entries for both bytes
-	// CueTools: ushort* ptiblo0 = pt + (wrlo & 255) * maxNpar * 2;
-	// CueTools: ushort* ptiblo1 = pt + (wrlo >> 8) * maxNpar * 2 + maxNpar;
-	loIdx := int(wrlo & 0xff)
-	hiIdx := int(wrlo >> 8)
-
-	// Shift parity buffer left by 1 position and XOR in encode table values
-	// CueTools (for maxNpar=8):
-	// ((ulong*)wr)[0] = ((ulong*)(wr + 1))[0] ^ ((ulong*)ptiblo0)[0] ^ ((ulong*)ptiblo1)[0];
-	// ((ulong*)wr)[1] = (((ulong*)(wr))[1] >> 16) ^ ((ulong*)ptiblo0)[1] ^ ((ulong*)ptiblo1)[1];
-	//
-	// This shifts the parity array left by one uint16 and XORs in the table values.
-	for j := 0; j < ps.MaxNpar-1; j++ {
-		nextOff := base + (j+1)*2
-		next := uint16(ps.ParityBuf[nextOff]) | uint16(ps.ParityBuf[nextOff+1])<<8
-		result := next ^ ps.EncodeTab[loIdx][0][j] ^ ps.EncodeTab[hiIdx][1][j]
-		ps.ParityBuf[base+j*2] = byte(result)
-		ps.ParityBuf[base+j*2+1] = byte(result >> 8)
+	n := ps.MaxNpar
+	switch n {
+	case 16:
+		wr := (*[16]uint16)(ps.Parity[part*16:])
+		v := wr[0] ^ sample
+		lo := (*[16]uint16)(ps.enc[int(v&0xff)*32:])
+		hi := (*[16]uint16)(ps.enc[int(v>>8)*32+16:])
+		for j := 0; j < 15; j++ {
+			wr[j] = wr[j+1] ^ lo[j] ^ hi[j]
+		}
+		wr[15] = lo[15] ^ hi[15]
+	case 8:
+		wr := (*[8]uint16)(ps.Parity[part*8:])
+		v := wr[0] ^ sample
+		lo := (*[8]uint16)(ps.enc[int(v&0xff)*16:])
+		hi := (*[8]uint16)(ps.enc[int(v>>8)*16+8:])
+		for j := 0; j < 7; j++ {
+			wr[j] = wr[j+1] ^ lo[j] ^ hi[j]
+		}
+		wr[7] = lo[7] ^ hi[7]
+	default:
+		wr := ps.Parity[part*n : part*n+n]
+		v := wr[0] ^ sample
+		lo := ps.enc[int(v&0xff)*2*n : int(v&0xff)*2*n+n]
+		hi := ps.enc[int(v>>8)*2*n+n : int(v>>8)*2*n+2*n]
+		for j := 0; j < n-1; j++ {
+			wr[j] = wr[j+1] ^ lo[j] ^ hi[j]
+		}
+		wr[n-1] = lo[n-1] ^ hi[n-1]
 	}
-
-	// Last position gets just the table XOR (shifted in zero from the right)
-	lastIdx := ps.MaxNpar - 1
-	last := ps.EncodeTab[loIdx][0][lastIdx] ^ ps.EncodeTab[hiIdx][1][lastIdx]
-	ps.ParityBuf[base+lastIdx*2] = byte(last)
-	ps.ParityBuf[base+lastIdx*2+1] = byte(last >> 8)
 }
 
 func minInt(a, b int) int {
@@ -182,7 +197,7 @@ func minInt(a, b int) int {
 
 // Syndrome returns the syndrome matrix for current parity buffer.
 func (ps *ParityState) Syndrome() [][]uint16 {
-	return parity.Parity2Syndrome(ps.Stride, ps.Stride, ps.MaxNpar, ps.MaxNpar, ps.ParityBuf, 0, 0)
+	return parity.Parity2Syndrome16(ps.Stride, ps.Stride, ps.MaxNpar, ps.MaxNpar, ps.Parity, 0)
 }
 
 // SyndromeFirstRow returns only the first syndrome row for fast offset detection.
@@ -196,7 +211,7 @@ func (ps *ParityState) SyndromeFirstRow(offset int) []uint16 {
 	}
 
 	// Compute just row 0 with offset adjustment
-	syn := parity.Parity2SyndromeRow(0, ps.Stride, ps.MaxNpar, ps.MaxNpar, ps.ParityBuf, 0, -offset*2)
+	syn := parity.Parity2SyndromeRow16(0, ps.Stride, ps.MaxNpar, ps.MaxNpar, ps.Parity, -offset*2)
 	if syn == nil {
 		return nil
 	}
@@ -271,7 +286,7 @@ func (ps *ParityState) SyndromeWithOffset(offset int, strides int) [][]uint16 {
 		return nil // Offset too large for buffer
 	}
 
-	syn := parity.Parity2Syndrome(strides, ps.Stride, ps.MaxNpar, ps.MaxNpar, ps.ParityBuf, 0, -offset*2)
+	syn := parity.Parity2Syndrome16(strides, ps.Stride, ps.MaxNpar, ps.MaxNpar, ps.Parity, -offset*2)
 	g := parity.Galois16
 	// mirror CUETools AccurateRipVerify.GetSyndrome leadin/leadout adjustments
 	for part2 := 0; part2 < strides; part2++ {

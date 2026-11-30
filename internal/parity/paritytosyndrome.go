@@ -152,6 +152,53 @@ func Parity2Syndrome(stride, stride2, npar, npar2 int, parity []byte, pos, offse
 	return syn
 }
 
+// Parity2SyndromeRow16 is Parity2SyndromeRow for parity already held as
+// uint16 words (row-major stride2 x npar2), as the local parity accumulator
+// stores it. Results are identical to Parity2SyndromeRow on the equivalent
+// little-endian byte buffer.
+func Parity2SyndromeRow16(row, stride2, npar, npar2 int, parity []uint16, offset int) []uint16 {
+	if npar > npar2 || len(parity) < stride2*npar2 {
+		return nil
+	}
+	syn := make([]uint16, npar)
+	y1 := ((row-offset)%stride2 + stride2) % stride2
+	parityRowToSyndrome(syn, parity[y1*npar2:y1*npar2+npar2])
+	return syn
+}
+
+// Parity2Syndrome16 is Parity2Syndrome for parity held as uint16 words.
+// Results are identical to Parity2Syndrome on the equivalent byte buffer.
+func Parity2Syndrome16(stride, stride2, npar, npar2 int, parity []uint16, offset int) [][]uint16 {
+	if npar > npar2 || stride > stride2 || len(parity) < stride2*npar2 {
+		return nil
+	}
+	flat := make([]uint16, stride*npar) // one allocation for all rows
+	syn := make([][]uint16, stride)
+	for y := 0; y < stride; y++ {
+		row := flat[y*npar : y*npar+npar : y*npar+npar]
+		syn[y] = row
+		y1 := ((y-offset)%stride2 + stride2) % stride2
+		parityRowToSyndrome(row, parity[y1*npar2:y1*npar2+npar2])
+	}
+	return syn
+}
+
+// parityRowToSyndrome XORs into syn (len npar) the syndrome of one parity row.
+func parityRowToSyndrome(syn []uint16, prow []uint16) {
+	exp := Galois16.expTbl
+	logt := Galois16.logTbl
+	for x1, val := range prow {
+		if val == 0 {
+			continue
+		}
+		llo := int(logt[val]) + 0xffff
+		step := 1 + x1
+		for x := range syn {
+			syn[x] ^= exp[llo-step*x]
+		}
+	}
+}
+
 // Syndrome2Parity recovers parity bytes from a syndrome row (single stride row).
 // Returns parity bytes for that row (length npar*2).
 func (p *ParityToSyndrome) SyndromeRowToParity(syndrome []uint16) []uint16 {

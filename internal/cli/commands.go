@@ -402,8 +402,8 @@ func Verify(ctx context.Context, opts VerifyOptions) error {
 				fmt.Printf("Local Syndrome[0]: %v\n", syn[0])
 				fmt.Printf("Local Syndrome[1]: %v\n", syn[1])
 			}
-			parBuf := proc.Parity().State().ParityBuf
-			fmt.Printf("ParityBuf[0:32]: %v\n", parBuf[:32])
+			parBuf := proc.Parity().State().Parity
+			fmt.Printf("Parity[0:16]: %v\n", parBuf[:16])
 		}
 		fmt.Println()
 	}
