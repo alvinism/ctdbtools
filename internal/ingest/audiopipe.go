@@ -24,6 +24,8 @@ type audioBuffer struct {
 // allowing the decode and CRC calculation to happen in parallel.
 type AudioPipe struct {
 	reader io.ReadCloser
+	// fill reads the next chunk of samples; defaults to PCMChunk on reader.
+	fill func([]uint32) (int, error)
 
 	// Channel for passing buffers from reader to consumer
 	bufCh chan audioBuffer
@@ -43,11 +45,29 @@ type AudioPipe struct {
 // NewAudioPipe creates a new audio pipe that reads from the given source.
 // The bufferSize is the number of stereo samples per buffer (e.g., 16384).
 func NewAudioPipe(ctx context.Context, reader io.ReadCloser, bufferSize int) *AudioPipe {
+	p := newPipe(ctx, bufferSize)
+	p.reader = reader
+	p.fill = func(buf []uint32) (int, error) { return PCMChunk(reader, buf) }
+	return p
+}
+
+// NewSamplePipe is like NewAudioPipe but reads from any sample source, e.g.
+// a MultiSourceReader. The source is read in the pipe's goroutine, so the
+// decoder (ffmpeg) is drained continuously instead of stalling on a full OS
+// pipe while the consumer is busy; on macOS that stall-and-wake round trip
+// cost ~0.8 ms per 64 KiB chunk, several seconds per disc. Closing the pipe
+// does not close the source.
+func NewSamplePipe(ctx context.Context, read func([]uint32) (int, error), bufferSize int) *AudioPipe {
+	p := newPipe(ctx, bufferSize)
+	p.fill = read
+	return p
+}
+
+func newPipe(ctx context.Context, bufferSize int) *AudioPipe {
 	pipeCtx, cancel := context.WithCancel(ctx)
 	p := &AudioPipe{
-		reader: reader,
-		bufCh:  make(chan audioBuffer, 2), // Allow 2 buffers in flight
-		free:   make(chan []uint32, 4),
+		bufCh:  make(chan audioBuffer, 8), // up to 8 buffers in flight
+		free:   make(chan []uint32, 10),
 		size:   bufferSize,
 		ctx:    pipeCtx,
 		cancel: cancel,
@@ -88,7 +108,7 @@ func (p *AudioPipe) readLoop() {
 		buf := audioBuffer{samples: samples}
 
 		// Read samples
-		n, err := PCMChunk(p.reader, buf.samples)
+		n, err := p.fill(buf.samples)
 		buf.n = n
 		buf.err = err
 
@@ -115,6 +135,12 @@ func (p *AudioPipe) Read(buf []uint32) (int, error) {
 		n := copy(buf, p.current.samples[p.currentPos:p.current.n])
 		p.currentPos += n
 		return n, nil
+	}
+
+	// The previous buffer ended with a real error: report it rather than
+	// letting the closed channel turn it into io.EOF.
+	if p.current.err != nil && p.current.err != io.EOF {
+		return 0, p.current.err
 	}
 
 	// Get next buffer from channel
