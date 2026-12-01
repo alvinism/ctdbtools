@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,6 +23,18 @@ import (
 	"ctdbtools/internal/toc"
 	"ctdbtools/internal/version"
 )
+
+// out receives the verify/repair report. The CLI leaves it as os.Stdout; a
+// host embedding the core (the XLD plugin) redirects it with SetOutput.
+var out io.Writer = os.Stdout
+
+// SetOutput redirects the verify/repair report to w and returns the previous
+// writer. It is not safe to call while Verify or Repair is running.
+func SetOutput(w io.Writer) io.Writer {
+	prev := out
+	out = w
+	return prev
+}
 
 // ctdbResult holds the async CTDB lookup result.
 type ctdbResult struct {
@@ -181,11 +194,11 @@ func processCTDBResult(ctx context.Context, layout toc.Layout, proc *accuraterip
 		if result.err == network.ErrNotFound {
 			// Print TOCID with "not found" status
 			if tocErr != nil {
-				fmt.Printf("[CTDB TOCID: (error: %v)] not found.\n", tocErr)
+				fmt.Fprintf(out, "[CTDB TOCID: (error: %v)] not found.\n", tocErr)
 			} else {
-				fmt.Printf("[CTDB TOCID: %s] not found.\n", tocID)
+				fmt.Fprintf(out, "[CTDB TOCID: %s] not found.\n", tocID)
 			}
-			fmt.Printf("CTDB TOC: %s\n", layout.TOCString())
+			fmt.Fprintf(out, "CTDB TOC: %s\n", layout.TOCString())
 			return nil
 		}
 		return result.err
@@ -210,12 +223,15 @@ type VerifyOptions struct {
 	Debug            bool // Debug output for CRC comparison
 	ShowProgress     bool // Show progress bar during verification
 	SeparateDecoding bool // Use separate goroutine for decoding
+	// OnProgress, if set, receives progress updates instead of the terminal
+	// progress bar. Returning an error aborts the run.
+	OnProgress progress.Callback
 }
 
 // Verify runs a verification pass (decode PCM, compute CRCs/parity, query databases).
 func Verify(ctx context.Context, opts VerifyOptions) error {
 	// Print log header (CueTools format)
-	fmt.Printf("[CTDBTools log; Date: %s; Version: %s]\n",
+	fmt.Fprintf(out, "[CTDBTools log; Date: %s; Version: %s]\n",
 		time.Now().Format("2006/01/02 15:04:05"),
 		version.Version)
 
@@ -336,7 +352,12 @@ func Verify(ctx context.Context, opts VerifyOptions) error {
 
 	// Create progress reporter if enabled
 	var reporter *progress.Reporter
-	if opts.ShowProgress {
+	if opts.OnProgress != nil {
+		reporter = progress.NewReporter(
+			progress.WithCallback(opts.OnProgress),
+			progress.WithProgressBar(false),
+		)
+	} else if opts.ShowProgress {
 		reporter = progress.NewReporter(
 			progress.WithOutput(os.Stderr),
 			progress.WithProgressBar(true),
@@ -373,46 +394,46 @@ func Verify(ctx context.Context, opts VerifyOptions) error {
 	if opts.Debug {
 		tocID, err := layout.TOCID()
 		if err != nil {
-			fmt.Printf("TOCID: (error: %v)\n", err)
+			fmt.Fprintf(out, "TOCID: (error: %v)\n", err)
 		} else {
-			fmt.Printf("TOCID: %s\n", tocID)
+			fmt.Fprintf(out, "TOCID: %s\n", tocID)
 		}
 		printDebugLayout(layout, opts.Stride, opts.LastStride)
 		// Also print AudioLayout and Sources for split tracks
 		if useCueSheet && sheet.IsSplitTrack() {
 			audioLayout := sheet.GetAudioLayout()
-			fmt.Println("\n=== Split Track Details ===")
+			fmt.Fprintln(out, "\n=== Split Track Details ===")
 			for i, t := range audioLayout.Tracks {
-				fmt.Printf("  Track %d: Length=%d frames (%d samples)\n",
+				fmt.Fprintf(out, "  Track %d: Length=%d frames (%d samples)\n",
 					i+1, t.Length, t.Length*588)
 			}
-			fmt.Println("===========================")
+			fmt.Fprintln(out, "===========================")
 		}
 
 		// Debug CTDB CRC details
 		for track := 1; track <= layout.AudioTracks; track++ {
 			ctdbCRC := proc.TrackCTDBCRC(track, 0, opts.Stride, opts.LastStride)
-			fmt.Printf("Track %02d CTDB CRC: %08X (stride=%d, laststride=%d)\n", track, ctdbCRC, opts.Stride, opts.LastStride)
+			fmt.Fprintf(out, "Track %02d CTDB CRC: %08X (stride=%d, laststride=%d)\n", track, ctdbCRC, opts.Stride, opts.LastStride)
 
 			if track == 1 || track == layout.AudioTracks {
 				printDebugCTDBCRC(proc, layout, track, opts.Stride, opts.LastStride)
 			}
 		}
 		discCTDBCRC := proc.DiscCTDBCRC(0, opts.Stride, opts.LastStride)
-		fmt.Printf("Disc CTDB CRC: %08X\n", discCTDBCRC)
+		fmt.Fprintf(out, "Disc CTDB CRC: %08X\n", discCTDBCRC)
 		printDebugRollingTables(proc, layout.AudioTracks)
 
 		if opts.CalcParity {
 			syn := proc.Syndrome()
-			fmt.Printf("\nSyndrome rows: %d\n", len(syn))
+			fmt.Fprintf(out, "\nSyndrome rows: %d\n", len(syn))
 			if len(syn) > 0 {
-				fmt.Printf("Local Syndrome[0]: %v\n", syn[0])
-				fmt.Printf("Local Syndrome[1]: %v\n", syn[1])
+				fmt.Fprintf(out, "Local Syndrome[0]: %v\n", syn[0])
+				fmt.Fprintf(out, "Local Syndrome[1]: %v\n", syn[1])
 			}
 			parBuf := proc.Parity().State().Parity
-			fmt.Printf("Parity[0:16]: %v\n", parBuf[:16])
+			fmt.Fprintf(out, "Parity[0:16]: %v\n", parBuf[:16])
 		}
-		fmt.Println()
+		fmt.Fprintln(out)
 	}
 
 	var arPrefetch <-chan arResult
@@ -426,7 +447,7 @@ func Verify(ctx context.Context, opts VerifyOptions) error {
 		// This fixes the pass-by-value bug where processCTDBResult's modifications
 		// were lost, causing AccurateRip to use the wrong layout
 		if ctdbRes.detectedPregap > 0 {
-			fmt.Printf("Pregap length %s.\n", formatFramesAsTime(ctdbRes.detectedPregap))
+			fmt.Fprintf(out, "Pregap length %s.\n", formatFramesAsTime(ctdbRes.detectedPregap))
 			for i := range layout.Tracks {
 				layout.Tracks[i].Start += ctdbRes.detectedPregap
 			}
@@ -453,9 +474,9 @@ func Verify(ctx context.Context, opts VerifyOptions) error {
 			// Print TOCID with error status
 			tocID, tocErr := layout.TOCID()
 			if tocErr != nil {
-				fmt.Printf("[CTDB TOCID: (error: %v)] database access error: %v.\n", tocErr, err)
+				fmt.Fprintf(out, "[CTDB TOCID: (error: %v)] database access error: %v.\n", tocErr, err)
 			} else {
-				fmt.Printf("[CTDB TOCID: %s] database access error: %v.\n", tocID, err)
+				fmt.Fprintf(out, "[CTDB TOCID: %s] database access error: %v.\n", tocID, err)
 			}
 		}
 	}
@@ -466,9 +487,9 @@ func Verify(ctx context.Context, opts VerifyOptions) error {
 			// Print AccurateRip ID with error status
 			arID, _ := layout.AccurateRipID()
 			if arID != "" {
-				fmt.Printf("\n[AccurateRip ID: %s] database access error: %v.\n", arID, err)
+				fmt.Fprintf(out, "\n[AccurateRip ID: %s] database access error: %v.\n", arID, err)
 			} else {
-				fmt.Printf("\nAccurateRip: database access error: %v.\n", err)
+				fmt.Fprintf(out, "\nAccurateRip: database access error: %v.\n", err)
 			}
 		}
 	}
@@ -544,21 +565,21 @@ func queryAccurateRip(ctx context.Context, layout toc.Layout, proc *accuraterip.
 	}
 	if err != nil {
 		if err == network.ErrNotFound {
-			fmt.Printf("\n[AccurateRip ID: %s] not found.\n", arID)
+			fmt.Fprintf(out, "\n[AccurateRip ID: %s] not found.\n", arID)
 			return nil
 		}
 		return err
 	}
 
-	fmt.Printf("\n[AccurateRip ID: %s] found.\n", arID)
+	fmt.Fprintf(out, "\n[AccurateRip ID: %s] found.\n", arID)
 
-	fmt.Printf("AccurateRip: Found %d pressing(s)\n", len(resp.Disks))
+	fmt.Fprintf(out, "AccurateRip: Found %d pressing(s)\n", len(resp.Disks))
 
 	// Compare our CRCs against database for each track
 	// AccurateRip database stores either v1 or v2 CRC in the CRC field
 	// We need to compare both our v1 and v2 against the database CRC
 	// CueTools searches ±2939 samples for v1 matches, v2 only at offset 0
-	fmt.Println("Track   [  CRC   |   V2   ] Status")
+	fmt.Fprintln(out, "Track   [  CRC   |   V2   ] Status")
 	for track := 1; track <= layout.AudioTracks; track++ {
 		localV2 := proc.TrackCRCV2(track)
 
@@ -605,7 +626,7 @@ func queryAccurateRip(ctx context.Context, layout toc.Layout, proc *accuraterip.
 		if matchCount > 0 || v2MatchCount > 0 {
 			status = fmt.Sprintf("(%02d+%02d/%d) Accurately ripped", matchCount, v2MatchCount, totalCount)
 		}
-		fmt.Printf(" %02d     [%08x|%08x] %s\n", track, localAR, localV2, status)
+		fmt.Fprintf(out, " %02d     [%08x|%08x] %s\n", track, localAR, localV2, status)
 	}
 
 	// Search for matching offsets across all tracks (CueTools verbose mode behavior)
@@ -652,18 +673,18 @@ func queryAccurateRip(ctx context.Context, layout toc.Layout, proc *accuraterip.
 			offsetsFound++
 			shownOffsets[oi] = true
 			if offsetsFound > maxOffsetsToShow {
-				fmt.Println("More than 16 offsets match!")
+				fmt.Fprintln(out, "More than 16 offsets match!")
 				break
 			}
 
-			fmt.Printf("Offsetted by %d:\n", oi)
+			fmt.Fprintf(out, "Offsetted by %d:\n", oi)
 			for track := 1; track <= layout.AudioTracks; track++ {
 				tr := trackResults[track-1]
 				status := "Accurately ripped"
 				if tr.conf == 0 {
 					status = "No match"
 				}
-				fmt.Printf(" %02d     [%08x] (%02d/%d) %s\n", track, tr.crc, tr.conf, tr.total, status)
+				fmt.Fprintf(out, " %02d     [%08x] (%02d/%d) %s\n", track, tr.crc, tr.conf, tr.total, status)
 			}
 		}
 	}
@@ -714,17 +735,17 @@ func queryAccurateRip(ctx context.Context, layout toc.Layout, proc *accuraterip.
 		if matchingTracks < layout.AudioTracks && (matchingTracks+partialTracks) > 0 {
 			offsetsFound++
 			if offsetsFound > maxOffsetsToShow {
-				fmt.Println("More than 16 offsets match!")
+				fmt.Fprintln(out, "More than 16 offsets match!")
 				break
 			}
 
-			fmt.Printf("Offsetted by %d:\n", oi)
+			fmt.Fprintf(out, "Offsetted by %d:\n", oi)
 			for track := 1; track <= layout.AudioTracks; track++ {
 				tr := trackResults[track-1]
 				if tr.conf > 0 {
-					fmt.Printf(" %02d     [%08x] (%02d/%d) Accurately ripped\n", track, tr.crc, tr.conf, tr.total)
+					fmt.Fprintf(out, " %02d     [%08x] (%02d/%d) Accurately ripped\n", track, tr.crc, tr.conf, tr.total)
 				} else {
-					fmt.Printf(" %02d     [%08x] (%02d/%d) No match (V2 was not tested)\n", track, tr.crc, tr.conf, tr.total)
+					fmt.Fprintf(out, " %02d     [%08x] (%02d/%d) No match (V2 was not tested)\n", track, tr.crc, tr.conf, tr.total)
 				}
 			}
 		}
@@ -733,9 +754,9 @@ func queryAccurateRip(ctx context.Context, layout toc.Layout, proc *accuraterip.
 	// Show pressing details in verbose mode
 	if verbose {
 		for i, disk := range resp.Disks {
-			fmt.Printf("\n  Pressing %d: %d tracks\n", i+1, disk.TrackCount)
+			fmt.Fprintf(out, "\n  Pressing %d: %d tracks\n", i+1, disk.TrackCount)
 			for j, track := range disk.Tracks {
-				fmt.Printf("    Track %d: CRC=%08X Frame450=%08X count=%d\n", j+1, track.CRC, track.Frame450CRC, track.Count)
+				fmt.Fprintf(out, "    Track %d: CRC=%08X Frame450=%08X count=%d\n", j+1, track.CRC, track.Frame450CRC, track.Count)
 			}
 		}
 	}
@@ -769,12 +790,12 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 
 	// Print TOCID with "found" status
 	if tocErr != nil {
-		fmt.Printf("[CTDB TOCID: (error: %v)] found.\n", tocErr)
+		fmt.Fprintf(out, "[CTDB TOCID: (error: %v)] found.\n", tocErr)
 	} else {
-		fmt.Printf("[CTDB TOCID: %s] found.\n", tocID)
+		fmt.Fprintf(out, "[CTDB TOCID: %s] found.\n", tocID)
 	}
-	fmt.Printf("CTDB TOC: %s\n", tocStr)
-	fmt.Printf("CTDB: Found %d entries (total confidence: %d)\n", len(resp.Entries), resp.Total)
+	fmt.Fprintf(out, "CTDB TOC: %s\n", tocStr)
+	fmt.Fprintf(out, "CTDB: Found %d entries (total confidence: %d)\n", len(resp.Entries), resp.Total)
 
 	// Create CTDB client for parity fetches
 	httpClient := network.NewHTTPClient()
@@ -921,7 +942,7 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 				var errPositions []int
 				for _, tryOff := range candidates {
 					if verbose {
-						fmt.Printf("  DEBUG: Trying offset=%d for syndrome\n", tryOff)
+						fmt.Fprintf(out, "  DEBUG: Trying offset=%d for syndrome\n", tryOff)
 					}
 					if success, ec, ep := tryOffset(tryOff); success {
 						foundMatch = true
@@ -929,7 +950,7 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 						errCount = ec
 						errPositions = ep
 						if verbose {
-							fmt.Printf("  DEBUG CTDB Entry (conf=%d): Success at offset=%d, errCount=%d\n",
+							fmt.Fprintf(out, "  DEBUG CTDB Entry (conf=%d): Success at offset=%d, errCount=%d\n",
 								entry.Confidence, tryOff, ec)
 						}
 						break
@@ -1049,7 +1070,7 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 
 	// Display per-track CTDB verification status (CueTools format)
 	anyNoMatch := false
-	fmt.Println("Track | CTDB Status")
+	fmt.Fprintln(out, "Track | CTDB Status")
 	for track := 1; track <= layout.AudioTracks; track++ {
 		matches := trackMatches[track-1]
 		errInfo := trackErrorInfos[track-1]
@@ -1072,45 +1093,45 @@ func processCTDBResponse(ctx context.Context, layout toc.Layout, proc *accurater
 		} else {
 			status = "No entries to compare"
 		}
-		fmt.Printf(" %2d   | %s\n", track, status)
+		fmt.Fprintf(out, " %2d   | %s\n", track, status)
 	}
 
 	if discMatched {
-		fmt.Printf("Disc CRC: Match")
+		fmt.Fprintf(out, "Disc CRC: Match")
 		if bestOffset != 0 {
-			fmt.Printf(" (detected offset: %d samples)", bestOffset)
+			fmt.Fprintf(out, " (detected offset: %d samples)", bestOffset)
 		}
-		fmt.Println()
+		fmt.Fprintln(out)
 	} else if totalConfidence > 0 {
-		fmt.Println("Disc CRC: No match")
+		fmt.Fprintln(out, "Disc CRC: No match")
 	}
 	if anyNoMatch && unlocatableConfidence > 0 {
-		fmt.Printf("Note: tracks marked \"No match\" differ from CTDB (%d/%d) too much for parity to locate; they cannot be repaired.\n",
+		fmt.Fprintf(out, "Note: tracks marked \"No match\" differ from CTDB (%d/%d) too much for parity to locate; they cannot be repaired.\n",
 			unlocatableConfidence, totalConfidence)
 	}
 
 	// Display entry details in verbose mode
 	if verbose {
-		fmt.Println()
+		fmt.Fprintln(out)
 		for i, entry := range resp.Entries {
-			fmt.Printf("  Entry %d: CRC32=%08X confidence=%d npar=%d stride=%d\n",
+			fmt.Fprintf(out, "  Entry %d: CRC32=%08X confidence=%d npar=%d stride=%d\n",
 				i+1, entry.CRC32, entry.Confidence, entry.Npar, entry.Stride)
 			if len(entry.TrackCRCs) > 0 {
-				fmt.Printf("    Track CRCs: ")
+				fmt.Fprintf(out, "    Track CRCs: ")
 				for _, crc := range entry.TrackCRCs {
-					fmt.Printf("%08X ", crc)
+					fmt.Fprintf(out, "%08X ", crc)
 				}
-				fmt.Println()
+				fmt.Fprintln(out)
 			}
 			if entry.HasParity != "" {
-				fmt.Printf("    Parity available: %s\n", entry.HasParity)
+				fmt.Fprintf(out, "    Parity available: %s\n", entry.HasParity)
 			}
 		}
 
 		// Display metadata if present
 		if len(resp.Metadata) > 0 {
 			meta := resp.Metadata[0]
-			fmt.Printf("  Metadata: %s - %s (%s)\n", meta.Artist, meta.Album, meta.Year)
+			fmt.Fprintf(out, "  Metadata: %s - %s (%s)\n", meta.Artist, meta.Album, meta.Year)
 		}
 	}
 
@@ -1145,28 +1166,28 @@ func findCTDBOffsetByCRC(proc *accuraterip.Processor, expectedCRC uint32, stride
 
 // printDebugLayout prints layout information for debugging.
 func printDebugLayout(layout toc.Layout, stride, laststride int) {
-	fmt.Println("\n=== DEBUG: Layout Information ===")
-	fmt.Printf("AudioTracks: %d\n", layout.AudioTracks)
-	fmt.Printf("FirstAudio: %d\n", layout.FirstAudio)
-	fmt.Printf("Leadout: %d frames\n", layout.Leadout)
-	fmt.Printf("AudioLengthFrames: %d\n", layout.AudioLengthFrames())
-	fmt.Printf("Stride: %d, LastStride: %d\n", stride, laststride)
-	fmt.Printf("MaxOffset (calculated): %d\n", calculateMaxOffset(stride, laststride))
+	fmt.Fprintln(out, "\n=== DEBUG: Layout Information ===")
+	fmt.Fprintf(out, "AudioTracks: %d\n", layout.AudioTracks)
+	fmt.Fprintf(out, "FirstAudio: %d\n", layout.FirstAudio)
+	fmt.Fprintf(out, "Leadout: %d frames\n", layout.Leadout)
+	fmt.Fprintf(out, "AudioLengthFrames: %d\n", layout.AudioLengthFrames())
+	fmt.Fprintf(out, "Stride: %d, LastStride: %d\n", stride, laststride)
+	fmt.Fprintf(out, "MaxOffset (calculated): %d\n", calculateMaxOffset(stride, laststride))
 
-	fmt.Println("\nTrack details:")
+	fmt.Fprintln(out, "\nTrack details:")
 	for i, t := range layout.Tracks {
-		fmt.Printf("  Track %d: Start=%d Length=%d Pregap=%d\n",
+		fmt.Fprintf(out, "  Track %d: Start=%d Length=%d Pregap=%d\n",
 			i+1, t.Start, t.Length, t.Pregap)
 	}
 
-	fmt.Println("\nTrack positions (frames):")
+	fmt.Fprintln(out, "\nTrack positions (frames):")
 	for track := 1; track <= layout.AudioTracks; track++ {
 		startFrame := layout.TrackStartFrame(track)
 		lengthFrames := layout.TrackLengthFrames(track)
-		fmt.Printf("  Track %d: StartFrame=%d LengthFrames=%d Samples=%d\n",
+		fmt.Fprintf(out, "  Track %d: StartFrame=%d LengthFrames=%d Samples=%d\n",
 			track, startFrame, lengthFrames, lengthFrames*588)
 	}
-	fmt.Println("=================================")
+	fmt.Fprintln(out, "=================================")
 }
 
 // printDebugRollingTables prints rolling table values at key offsets.
@@ -1176,23 +1197,23 @@ func printDebugRollingTables(proc *accuraterip.Processor, audioTracks int) {
 		return
 	}
 
-	fmt.Println("\n=== DEBUG: Rolling Table State ===")
-	fmt.Printf("MaxOffset: %d\n", rolling.MaxOffset)
-	fmt.Printf("OffsetRangeAR: %d\n", rolling.OffsetRangeAR)
+	fmt.Fprintln(out, "\n=== DEBUG: Rolling Table State ===")
+	fmt.Fprintf(out, "MaxOffset: %d\n", rolling.MaxOffset)
+	fmt.Fprintf(out, "OffsetRangeAR: %d\n", rolling.OffsetRangeAR)
 
 	// Print CRC state at key offsets for each track
 	for track := 0; track <= audioTracks; track++ {
-		fmt.Printf("\nTrack %d:\n", track)
+		fmt.Fprintf(out, "\nTrack %d:\n", track)
 
 		// Show values at offset 0 (accumulated state)
-		fmt.Printf("  Offset 0: CRCAR=%08X CRCSM=%08X CRCV2=%08X\n",
+		fmt.Fprintf(out, "  Offset 0: CRCAR=%08X CRCSM=%08X CRCV2=%08X\n",
 			rolling.CRCAR[track][0],
 			rolling.CRCSM[track][0],
 			rolling.CRCV2[track][0])
 
 		// Show values at 2*maxOffset (final accumulated CRC32/CRCWN)
 		if 2*rolling.MaxOffset < len(rolling.CRC32[track]) {
-			fmt.Printf("  Offset 2*maxOffset (%d): CRC32=%08X CRCWN=%08X CRCNL=%d\n",
+			fmt.Fprintf(out, "  Offset 2*maxOffset (%d): CRC32=%08X CRCWN=%08X CRCNL=%d\n",
 				2*rolling.MaxOffset,
 				rolling.CRC32[track][2*rolling.MaxOffset],
 				rolling.CRCWN[track][2*rolling.MaxOffset],
@@ -1200,7 +1221,7 @@ func printDebugRollingTables(proc *accuraterip.Processor, audioTracks int) {
 		}
 
 		// Show head values (first few offsets)
-		fmt.Printf("  Head [0..4]: CRC32=[%08X %08X %08X %08X %08X]\n",
+		fmt.Fprintf(out, "  Head [0..4]: CRC32=[%08X %08X %08X %08X %08X]\n",
 			rolling.CRC32[track][0],
 			rolling.CRC32[track][1],
 			rolling.CRC32[track][2],
@@ -1210,7 +1231,7 @@ func printDebugRollingTables(proc *accuraterip.Processor, audioTracks int) {
 		// Show tail values (around 2*maxOffset - samples)
 		tailStart := 2*rolling.MaxOffset - 5
 		if tailStart >= 0 && tailStart+4 < len(rolling.CRC32[track]) {
-			fmt.Printf("  Tail [%d..%d]: CRC32=[%08X %08X %08X %08X %08X]\n",
+			fmt.Fprintf(out, "  Tail [%d..%d]: CRC32=[%08X %08X %08X %08X %08X]\n",
 				tailStart, tailStart+4,
 				rolling.CRC32[track][tailStart],
 				rolling.CRC32[track][tailStart+1],
@@ -1219,7 +1240,7 @@ func printDebugRollingTables(proc *accuraterip.Processor, audioTracks int) {
 				rolling.CRC32[track][tailStart+4])
 		}
 	}
-	fmt.Println("==================================")
+	fmt.Fprintln(out, "==================================")
 }
 
 // calculateMaxOffset mirrors CueTools maxOffset calculation.
@@ -1245,8 +1266,8 @@ func printDebugCTDBCRC(proc *accuraterip.Processor, layout toc.Layout, track, st
 	suffixSamples := laststride / 2
 	oi := 0 // offset = 0
 
-	fmt.Printf("       === CTDBCRC Debug for track %d ===\n", track)
-	fmt.Printf("       prefixSamples=%d, suffixSamples=%d, oi=%d\n", prefixSamples, suffixSamples, oi)
+	fmt.Fprintf(out, "       === CTDBCRC Debug for track %d ===\n", track)
+	fmt.Fprintf(out, "       prefixSamples=%d, suffixSamples=%d, oi=%d\n", prefixSamples, suffixSamples, oi)
 
 	// Show track positions
 	var posA, posB int
@@ -1260,7 +1281,7 @@ func printDebugCTDBCRC(proc *accuraterip.Processor, layout toc.Layout, track, st
 	} else {
 		posB = layout.Leadout*588 - suffixSamples
 	}
-	fmt.Printf("       posA=%d, posB=%d, chunk=%d samples, %d bytes\n", posA, posB, posB-posA, (posB-posA)*4)
+	fmt.Fprintf(out, "       posA=%d, posB=%d, chunk=%d samples, %d bytes\n", posA, posB, posB-posA, (posB-posA)*4)
 
 	// Show CRC values being used
 	maxOffset := rolling.MaxOffset
@@ -1297,40 +1318,40 @@ func printDebugCTDBCRC(proc *accuraterip.Processor, layout toc.Layout, track, st
 			crcBSource = fmt.Sprintf("CRC32[%d][%d]", track, 2*maxOffset-suffixSamples)
 		}
 	}
-	fmt.Printf("       crcA=%08X from %s\n", crcA, crcASource)
-	fmt.Printf("       crcB=%08X from %s\n", crcB, crcBSource)
+	fmt.Fprintf(out, "       crcA=%08X from %s\n", crcA, crcASource)
+	fmt.Fprintf(out, "       crcB=%08X from %s\n", crcB, crcBSource)
 
 	// For last track, also show surrounding values
 	if track == layout.AudioTracks {
 		tailOffset := 2*maxOffset - suffixSamples
-		fmt.Printf("       Tail region around offset %d:\n", tailOffset)
+		fmt.Fprintf(out, "       Tail region around offset %d:\n", tailOffset)
 		for i := -3; i <= 3; i++ {
 			off := tailOffset + i
 			if off >= 0 && off < len(rolling.CRC32[track]) {
-				fmt.Printf("         CRC32[%d][%d] = %08X\n", track, off, rolling.CRC32[track][off])
+				fmt.Fprintf(out, "         CRC32[%d][%d] = %08X\n", track, off, rolling.CRC32[track][off])
 			}
 		}
 		// Also show offset 2*maxOffset (final accumulated)
-		fmt.Printf("       Final CRC at 2*maxOffset (%d): %08X\n", 2*maxOffset, rolling.CRC32[track][2*maxOffset])
+		fmt.Fprintf(out, "       Final CRC at 2*maxOffset (%d): %08X\n", 2*maxOffset, rolling.CRC32[track][2*maxOffset])
 		// And show what we'd expect if posInTrack = trackTotal - suffixSamples at that offset
 		trackTotal := layout.TrackLengthFrames(track) * 588
 		expectedPos := trackTotal - suffixSamples
-		fmt.Printf("       Track total samples: %d, expectedPos for suffix: %d\n", trackTotal, expectedPos)
+		fmt.Fprintf(out, "       Track total samples: %d, expectedPos for suffix: %d\n", trackTotal, expectedPos)
 		// Also show a few values in the head region to compare with tail
 		if expectedPos < maxOffset {
-			fmt.Printf("       (expectedPos is in head region, should have been copied to tail)\n")
-			fmt.Printf("       CRC32[%d][%d] (head) = %08X\n", track, expectedPos, rolling.CRC32[track][expectedPos])
+			fmt.Fprintf(out, "       (expectedPos is in head region, should have been copied to tail)\n")
+			fmt.Fprintf(out, "       CRC32[%d][%d] (head) = %08X\n", track, expectedPos, rolling.CRC32[track][expectedPos])
 		}
 
 		// Show previous track's final value
-		fmt.Printf("       Previous track (track %d) final CRC at [%d][%d]: %08X\n",
+		fmt.Fprintf(out, "       Previous track (track %d) final CRC at [%d][%d]: %08X\n",
 			track-1, track-1, 2*maxOffset, rolling.CRC32[track-1][2*maxOffset])
 		// Show this track's head
-		fmt.Printf("       This track head [0]: CRC32=%08X\n", rolling.CRC32[track][0])
+		fmt.Fprintf(out, "       This track head [0]: CRC32=%08X\n", rolling.CRC32[track][0])
 		// Show the expected neededCrcB
-		fmt.Printf("       Needed crcB for correct result: DA7D6B85\n")
+		fmt.Fprintf(out, "       Needed crcB for correct result: DA7D6B85\n")
 	}
-	fmt.Printf("       =====================================\n")
+	fmt.Fprintf(out, "       =====================================\n")
 }
 
 // probeSplitTrackDurations probes audio files to determine the correct TOC for split tracks.
@@ -1409,7 +1430,7 @@ func probeSplitTrackDurations(ctx context.Context, sheet *ingest.CueSheet) error
 			if diff < 0 {
 				what, n = "beyond", -diff
 			}
-			fmt.Printf("Note: %s is not CD-frame aligned (%d samples %s %d frames); treating it as %d frames.\n",
+			fmt.Fprintf(out, "Note: %s is not CD-frame aligned (%d samples %s %d frames); treating it as %d frames.\n",
 				filepath.Base(paths[i]), n, what, frames, frames)
 		}
 	}
@@ -1472,9 +1493,9 @@ func printTrackCRCTable(proc *accuraterip.Processor, audioTracks int, logData *l
 	// CueTools format: Track Peak [ CRC32  ] [W/O NULL] [  LOG   ]
 	hasLogData := logData != nil && len(logData.Tracks) > 0
 	if hasLogData {
-		fmt.Println("\nTrack Peak [ CRC32  ] [W/O NULL] [  LOG   ]")
+		fmt.Fprintln(out, "\nTrack Peak [ CRC32  ] [W/O NULL] [  LOG   ]")
 	} else {
-		fmt.Println("\nTrack Peak [ CRC32  ] [W/O NULL]")
+		fmt.Fprintln(out, "\nTrack Peak [ CRC32  ] [W/O NULL]")
 	}
 
 	// Display disc-wide row first (CueTools format)
@@ -1483,9 +1504,9 @@ func printTrackCRCTable(proc *accuraterip.Processor, audioTracks int, logData *l
 	discPeak := proc.TrackPeak(0)
 	if hasLogData {
 		logStatus := getLogStatus(discCRC, discCRCWN, &logData.Disc)
-		fmt.Printf(" -- %5.1f [%08X] [%08X] %s\n", discPeak, discCRC, discCRCWN, logStatus)
+		fmt.Fprintf(out, " -- %5.1f [%08X] [%08X] %s\n", discPeak, discCRC, discCRCWN, logStatus)
 	} else {
-		fmt.Printf(" -- %5.1f [%08X] [%08X]\n", discPeak, discCRC, discCRCWN)
+		fmt.Fprintf(out, " -- %5.1f [%08X] [%08X]\n", discPeak, discCRC, discCRCWN)
 	}
 
 	// Then per-track rows
@@ -1495,9 +1516,9 @@ func printTrackCRCTable(proc *accuraterip.Processor, audioTracks int, logData *l
 		peak := proc.TrackPeak(track)
 		if hasLogData && track <= len(logData.Tracks) {
 			logStatus := getLogStatus(crc32, crcwn, &logData.Tracks[track-1])
-			fmt.Printf(" %02d %5.1f [%08X] [%08X] %s\n", track, peak, crc32, crcwn, logStatus)
+			fmt.Fprintf(out, " %02d %5.1f [%08X] [%08X] %s\n", track, peak, crc32, crcwn, logStatus)
 		} else {
-			fmt.Printf(" %02d %5.1f [%08X] [%08X]\n", track, peak, crc32, crcwn)
+			fmt.Fprintf(out, " %02d %5.1f [%08X] [%08X]\n", track, peak, crc32, crcwn)
 		}
 	}
 }
@@ -1542,11 +1563,24 @@ type RepairOptions struct {
 	Encoder      audio.EncoderPreference // FLAC encoder preference
 	Compression  int                     // FLAC compression level 0-8
 	CopyMetadata bool                    // Copy metadata from source files
+
+	// The following are for hosts embedding the core (the XLD plugin); the CLI
+	// leaves them unset.
+
+	// HostWriter, if set, writes the repaired audio instead of the built-in
+	// writers. Format, Encoder, Compression and CopyMetadata are then unused.
+	HostWriter repair.HostWriter
+	// Select, if set, chooses among several repair candidates instead of the
+	// prompt on stdin. It returns the chosen candidate's Number, or 0 to abort.
+	Select func(candidates []*repair.RepairCandidate) int
+	// OnProgress, if set, receives progress updates instead of the terminal
+	// progress bar.
+	OnProgress progress.Callback
 }
 
 // Repair runs the repair process on an audio file using CTDB parity data.
 func Repair(ctx context.Context, opts RepairOptions) error {
-	fmt.Printf("[CTDBTools repair; Date: %s; Version: %s]\n",
+	fmt.Fprintf(out, "[CTDBTools repair; Date: %s; Version: %s]\n",
 		time.Now().Format("2006/01/02 15:04:05"),
 		version.Version)
 
@@ -1641,15 +1675,21 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 	}
 	lastStride := opts.Stride + ((finalSampleCount-pregap)*2)%opts.Stride
 
-	// Create sample cache if not dry-run (to avoid second FFmpeg pass during correction)
+	// Create sample cache if not dry-run (to avoid second FFmpeg pass during correction).
+	// A host writer decodes the sources again itself, so needs no cache.
 	var sampleCache *ingest.SampleCache
-	if !opts.DryRun {
+	if !opts.DryRun && opts.HostWriter == nil {
 		sampleCache = ingest.NewSampleCache(int64(finalSampleCount))
 	}
 
 	// Create progress reporter
 	var reporter *progress.Reporter
-	if opts.ShowProgress {
+	if opts.OnProgress != nil {
+		reporter = progress.NewReporter(
+			progress.WithCallback(opts.OnProgress),
+			progress.WithProgressBar(false),
+		)
+	} else if opts.ShowProgress {
 		reporter = progress.NewReporter(
 			progress.WithOutput(os.Stderr),
 			progress.WithProgressBar(true),
@@ -1695,9 +1735,9 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 		<-procCh
 		if ctdbRes.err == network.ErrNotFound {
 			if tocErr != nil {
-				fmt.Printf("[CTDB TOCID: (error: %v)] not found.\n", tocErr)
+				fmt.Fprintf(out, "[CTDB TOCID: (error: %v)] not found.\n", tocErr)
 			} else {
-				fmt.Printf("[CTDB TOCID: %s] not found.\n", tocID)
+				fmt.Fprintf(out, "[CTDB TOCID: %s] not found.\n", tocID)
 			}
 			return fmt.Errorf("no CTDB entries found for this disc")
 		}
@@ -1713,14 +1753,14 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 
 	// Print pregap info if detected (applied to the layout below)
 	if ctdbRes.detectedPregap > 0 {
-		fmt.Printf("Pregap length %s.\n", formatFramesAsTime(ctdbRes.detectedPregap))
+		fmt.Fprintf(out, "Pregap length %s.\n", formatFramesAsTime(ctdbRes.detectedPregap))
 	}
 
 	// Print "found" message
 	if tocErr != nil {
-		fmt.Printf("[CTDB TOCID: (error: %v)] found.\n", tocErr)
+		fmt.Fprintf(out, "[CTDB TOCID: (error: %v)] found.\n", tocErr)
 	} else {
-		fmt.Printf("[CTDB TOCID: %s] found.\n", tocID)
+		fmt.Fprintf(out, "[CTDB TOCID: %s] found.\n", tocID)
 	}
 
 	// Apply detected pregap correction AFTER audio processing
@@ -1736,9 +1776,9 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 	}
 
 	// Wait for parity data (may already be complete)
-	fmt.Print("Fetching parity data...")
+	fmt.Fprint(out, "Fetching parity data...")
 	parityRes := <-parityCh
-	fmt.Print("\r                       \r") // Clear the message
+	fmt.Fprint(out, "\r                       \r") // Clear the message
 	if parityRes.err != nil {
 		return fmt.Errorf("failed to fetch parity: %w", parityRes.err)
 	}
@@ -1755,7 +1795,7 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 		ctdbSyndrome, ok := parityData[i]
 		if !ok || ctdbSyndrome == nil {
 			if opts.Verbose {
-				fmt.Printf("Skipping entry %d: failed to fetch parity\n", i+1)
+				fmt.Fprintf(out, "Skipping entry %d: failed to fetch parity\n", i+1)
 			}
 			continue
 		}
@@ -1778,10 +1818,10 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 		c.Number = i + 1
 	}
 
-	fmt.Printf("Found %d CTDB entries:\n\n", len(candidates))
+	fmt.Fprintf(out, "Found %d CTDB entries:\n\n", len(candidates))
 
 	// Display candidates
-	fmt.Println("  #  Confidence  Errors  Error Positions")
+	fmt.Fprintln(out, "  #  Confidence  Errors  Error Positions")
 	for _, c := range candidates {
 		errStr := "0"
 		positions := c.ErrorPositions
@@ -1796,9 +1836,9 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 			positions = "(no errors)"
 		}
 
-		fmt.Printf("  %d  %-10d  %-6s  %s\n", c.Number, c.Entry.Confidence, errStr, positions)
+		fmt.Fprintf(out, "  %d  %-10d  %-6s  %s\n", c.Number, c.Entry.Confidence, errStr, positions)
 	}
-	fmt.Println()
+	fmt.Fprintln(out)
 
 	// matchesAbove reports which tracks already match each CTDB entry with
 	// confidence above conf (including entries without parity). Only those
@@ -1831,22 +1871,28 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Auto-selected entry #%d (confidence %d)\n", selected.Number, selected.Entry.Confidence)
+		fmt.Fprintf(out, "Auto-selected entry #%d (confidence %d)\n", selected.Number, selected.Entry.Confidence)
 	} else {
 		// Interactive selection
-		selected = selectRepairCandidate(candidates)
+		if opts.Select != nil && len(candidates) > 1 {
+			if n := opts.Select(candidates); n >= 1 && n <= len(candidates) {
+				selected = candidates[n-1]
+			}
+		} else {
+			selected = selectRepairCandidate(candidates)
+		}
 		if selected == nil {
 			return fmt.Errorf("no suitable entry selected")
 		}
 		if conflicts := repair.ConflictingTracks(selected, matchesAbove(selected.Entry.Confidence)); len(conflicts) > 0 {
-			fmt.Printf("WARNING: entry #%d will modify track(s) %v, which already match a higher-confidence CTDB entry.\n",
+			fmt.Fprintf(out, "WARNING: entry #%d will modify track(s) %v, which already match a higher-confidence CTDB entry.\n",
 				selected.Number, conflicts)
 		}
 	}
 
 	// Check if repair is needed
 	if selected.ErrorCount == 0 {
-		fmt.Println("\nNo errors detected - file matches CTDB perfectly!")
+		fmt.Fprintln(out, "\nNo errors detected - file matches CTDB perfectly!")
 		return nil
 	}
 
@@ -1861,7 +1907,7 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 	}
 
 	// Execute repair
-	fmt.Printf("\nRepairing %d errors using entry #%d (confidence %d)...\n\n",
+	fmt.Fprintf(out, "\nRepairing %d errors using entry #%d (confidence %d)...\n\n",
 		selected.ErrorCount, selected.Number, selected.Entry.Confidence)
 
 	// Determine input path for repair
@@ -1880,6 +1926,16 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 	originalCuePath := opts.CuePath
 	if originalCuePath == "" && sheet.CuePath != "" {
 		originalCuePath = sheet.CuePath
+	}
+
+	// A host writer encodes with its own format; the core only needs the
+	// extension, for file names and the CUE sheet.
+	if opts.HostWriter != nil && !opts.DryRun {
+		ext, err := opts.HostWriter.Extension(ctx)
+		if err != nil {
+			return err
+		}
+		opts.Format = audio.OutputFormat(strings.TrimPrefix(ext, "."))
 	}
 
 	repairOpts := repair.RepairOptions{
@@ -1904,30 +1960,55 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 		CopyMetadata:    opts.CopyMetadata,
 	}
 
-	result, err := repair.Execute(ctx, proc, selected.Entry, ctdbSyndrome, layout, repairOpts)
+	// With a host writer the core only computes the corrections (a dry run);
+	// the host applies them below.
+	execOpts := repairOpts
+	if opts.HostWriter != nil {
+		execOpts.DryRun = true
+	}
+	result, err := repair.Execute(ctx, proc, selected.Entry, ctdbSyndrome, layout, execOpts)
 	if err != nil {
 		return fmt.Errorf("repair failed: %w", err)
 	}
 
 	// Display track results
-	fmt.Println("Track | Status")
-	fmt.Println("----- | ------")
+	fmt.Fprintln(out, "Track | Status")
+	fmt.Fprintln(out, "----- | ------")
 	for _, tr := range result.TrackResults {
 		status := "OK (no errors)"
 		if tr.ErrorCount > 0 {
 			status = fmt.Sprintf("Repaired %d samples", tr.ErrorCount)
 		}
-		fmt.Printf(" %02d   | %s\n", tr.Track, status)
+		fmt.Fprintf(out, " %02d   | %s\n", tr.Track, status)
 	}
 
 	// Display pregap info if present
 	if layout.Tracks[0].Pregap > 0 {
-		fmt.Printf("\nPregap: %s\n", formatFramesAsTime(layout.Tracks[0].Pregap))
+		fmt.Fprintf(out, "\nPregap: %s\n", formatFramesAsTime(layout.Tracks[0].Pregap))
 	}
 
 	if opts.DryRun {
-		fmt.Println("\n(dry-run mode - no files written)")
+		fmt.Fprintln(out, "\n(dry-run mode - no files written)")
 		return nil
+	}
+
+	if opts.HostWriter != nil {
+		var sources []string
+		for _, src := range sheet.Sources {
+			p := src.FilePath
+			if p != "" && !filepath.IsAbs(p) && sheet.CueDir != "" {
+				p = filepath.Join(sheet.CueDir, p)
+			}
+			sources = append(sources, p)
+		}
+		files, err := repair.PlanHostFiles(opts.OutputDir, result.Corrections, layout, repairOpts, sources)
+		if err != nil {
+			return fmt.Errorf("repair failed: %w", err)
+		}
+		if err := opts.HostWriter.WriteFiles(ctx, files); err != nil {
+			return fmt.Errorf("repair failed: %w", err)
+		}
+		result.Success = true
 	}
 
 	// Write output files
@@ -1936,20 +2017,20 @@ func Repair(ctx context.Context, opts RepairOptions) error {
 		return fmt.Errorf("failed to write output files: %w", err)
 	}
 
-	fmt.Printf("\nOutput files written to %s:\n", opts.OutputDir)
+	fmt.Fprintf(out, "\nOutput files written to %s:\n", opts.OutputDir)
 	if len(outputFiles.AudioPaths) > 1 {
 		// Split-track mode: show all audio files
 		for _, audioPath := range outputFiles.AudioPaths {
-			fmt.Printf("  - %s\n", filepath.Base(audioPath))
+			fmt.Fprintf(out, "  - %s\n", filepath.Base(audioPath))
 		}
 	} else {
 		// Single-file mode
-		fmt.Printf("  - %s\n", filepath.Base(outputFiles.AudioPath))
+		fmt.Fprintf(out, "  - %s\n", filepath.Base(outputFiles.AudioPath))
 	}
-	fmt.Printf("  - %s\n", filepath.Base(outputFiles.CUEPath))
-	fmt.Printf("  - %s\n", filepath.Base(outputFiles.LogPath))
+	fmt.Fprintf(out, "  - %s\n", filepath.Base(outputFiles.CUEPath))
+	fmt.Fprintf(out, "  - %s\n", filepath.Base(outputFiles.LogPath))
 
-	fmt.Printf("\nRepair complete. Verify with: ctdbtools verify %s/%s\n",
+	fmt.Fprintf(out, "\nRepair complete. Verify with: ctdbtools verify %s/%s\n",
 		opts.OutputDir, filepath.Base(outputFiles.CUEPath))
 
 	return nil
@@ -1966,7 +2047,7 @@ func selectRepairCandidate(candidates []*repair.RepairCandidate) *repair.RepairC
 
 	reader := bufio.NewReader(os.Stdin)
 	for {
-		fmt.Printf("Select entry for repair (1-%d): ", len(candidates))
+		fmt.Fprintf(out, "Select entry for repair (1-%d): ", len(candidates))
 		input, err := reader.ReadString('\n')
 		if err != nil {
 			return nil
@@ -1975,7 +2056,7 @@ func selectRepairCandidate(candidates []*repair.RepairCandidate) *repair.RepairC
 		input = strings.TrimSpace(input)
 		idx, err := strconv.Atoi(input)
 		if err != nil || idx < 1 || idx > len(candidates) {
-			fmt.Printf("Invalid selection. Enter a number between 1 and %d.\n", len(candidates))
+			fmt.Fprintf(out, "Invalid selection. Enter a number between 1 and %d.\n", len(candidates))
 			continue
 		}
 

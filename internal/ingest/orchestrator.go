@@ -57,12 +57,11 @@ func (d *directReader) Read(buf []uint32) (int, error) {
 // Reports progress via the provided reporter.
 // If SeparateDecoding is enabled, uses a background goroutine for buffered decoding (like CueTools AudioPipe).
 func ProcessFileWithProgress(ctx context.Context, audioPath string, layout toc.Layout, opts ProcessOptions) (*accuraterip.Processor, error) {
-	r, cmd, err := PCMStream(ctx, audioPath)
+	r, err := OpenPCM(ctx, audioPath)
 	if err != nil {
 		return nil, err
 	}
-	defer cmd.Process.Kill()
-	defer cmd.Wait()
+	defer r.Close()
 
 	// Choose between direct reading and buffered AudioPipe
 	var reader sampleReader
@@ -73,8 +72,7 @@ func ProcessFileWithProgress(ctx context.Context, audioPath string, layout toc.L
 		defer pipe.Close()
 		reader = pipe
 	} else {
-		// Direct reading from FFmpeg output
-		defer r.Close()
+		// Direct reading from the decoder output
 		reader = &directReader{r: r}
 	}
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build script for ctdbtools
-# Creates cross-platform binaries in dist/
+# Creates cross-platform binaries in dist/, plus the XLD plugin when run on a Mac
 
 set -e
 
@@ -39,6 +39,14 @@ for target in "${TARGETS[@]}"; do
     echo "Building ${OUTPUT_NAME}..."
     GOOS="$GOOS" GOARCH="$GOARCH" go build -ldflags="-s -w" -o "$DIST_DIR/$OUTPUT_NAME" ./cmd/ctdbtools
 done
+
+# The XLD plugin can only be built on a Mac (it needs clang and the macOS SDK).
+if [ "$(uname)" = "Darwin" ]; then
+    echo "Building XLD plugin..."
+    make -C "$PROJECT_ROOT/xld-plugin" check dist
+else
+    echo "Skipping XLD plugin (needs macOS)"
+fi
 
 echo ""
 echo "Build complete! Binaries in dist/:"

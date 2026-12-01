@@ -82,3 +82,33 @@ jobs:
       with:
         files: dist/*
         generate_release_notes: true
+
+  # The XLD plugin: a macOS bundle with the Go core linked in, so it needs a Mac.
+  plugin:
+    runs-on: macos-latest
+    needs: build  # on a tag, the build job creates the release this job adds to
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v6
+      with:
+        go-version-file: 'go.mod'
+        check-latest: true
+        cache: true
+
+    - name: Build, check and package the XLD plugin
+      run: make -C xld-plugin check dist
+
+    - name: Upload plugin artifact (CI)
+      uses: actions/upload-artifact@v4
+      with:
+        name: xld-plugin
+        path: dist/XLDCTDBPlugin-macos-universal.zip
+
+    # Only runs on tag pushes like refs/tags/v1.2.3
+    - name: Add the plugin to the GitHub Release
+      if: startsWith(github.ref, 'refs/tags/v')
+      uses: softprops/action-gh-release@v2
+      with:
+        files: dist/XLDCTDBPlugin-macos-universal.zip

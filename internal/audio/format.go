@@ -30,8 +30,12 @@ func (f OutputFormat) Extension() string {
 	switch f {
 	case FormatFLAC:
 		return ".flac"
-	default:
+	case FormatWAV, "":
 		return ".wav"
+	default:
+		// A format written by a host application's encoder (repair.HostWriter),
+		// named by its extension.
+		return "." + string(f)
 	}
 }
 

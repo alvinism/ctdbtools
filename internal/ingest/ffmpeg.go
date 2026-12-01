@@ -15,6 +15,9 @@ import (
 // CheckDependencies verifies that required external tools (ffmpeg, ffprobe) are available.
 // Returns an error with a helpful message if any dependency is missing.
 func CheckDependencies() error {
+	if external() != nil {
+		return nil
+	}
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		return fmt.Errorf("ffmpeg not found in PATH: please install ffmpeg, if you already have it installed, ensure it is in your PATH")
 	}
@@ -81,6 +84,9 @@ func PCMChunk(r io.Reader, buf []uint32) (int, error) {
 
 // ProbeSampleRate uses ffprobe to get the sample rate of an audio file in Hz.
 func ProbeSampleRate(ctx context.Context, input string) (int, error) {
+	if info, ok, err := externalInfo(ctx, input); ok {
+		return info.SampleRate, err
+	}
 	args := []string{
 		"-v", "error",
 		"-select_streams", "a:0",
@@ -107,6 +113,9 @@ func ProbeSampleRate(ctx context.Context, input string) (int, error) {
 // bits_per_raw_sample when valid (more accurate for FLAC 24-bit).
 // Returns 0, nil when neither field provides a valid depth (metadata unavailable).
 func ProbeBitDepth(ctx context.Context, input string) (int, error) {
+	if info, ok, err := externalInfo(ctx, input); ok {
+		return info.BitsPerSample, err
+	}
 	args := []string{
 		"-v", "error",
 		"-select_streams", "a:0",
@@ -141,6 +150,9 @@ func ProbeBitDepth(ctx context.Context, input string) (int, error) {
 // the effective bit depth by checking which bits are actually used.
 // This detects padded audio (e.g., 16-bit CD audio stored in a 24-bit container).
 func ProbeEffectiveBitDepth(ctx context.Context, input string) (int, error) {
+	if info, ok, err := externalInfo(ctx, input); ok {
+		return info.EffectiveBits, err
+	}
 	args := []string{
 		"-v", "error",
 		"-i", input,
@@ -215,6 +227,9 @@ func ValidateCDFormat(ctx context.Context, path string) error {
 // (e.g., WMA uses time_base=1/1000 so duration_ts is in milliseconds, not samples).
 // Callers should fall back to frame-based duration when this returns 0.
 func ProbeSampleCount(ctx context.Context, input string) (int64, error) {
+	if info, ok, err := externalInfo(ctx, input); ok {
+		return info.Samples, err
+	}
 	args := []string{
 		"-v", "error",
 		"-select_streams", "a:0",
@@ -262,6 +277,10 @@ func ProbeSampleCount(ctx context.Context, input string) (int64, error) {
 
 // ProbeDurationFrames uses ffprobe to get the duration of an audio file in CD frames (1/75 sec).
 func ProbeDurationFrames(ctx context.Context, input string) (int, error) {
+	if info, ok, err := externalInfo(ctx, input); ok {
+		// Round to the nearest CD frame, as the ffprobe path does.
+		return int((info.Samples + 294) / 588), err
+	}
 	args := []string{
 		"-v", "error",
 		"-show_entries", "format=duration",

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os/exec"
 	"path/filepath"
 )
 
@@ -16,7 +15,6 @@ type MultiSourceReader struct {
 	cueDir        string
 	currentIdx    int
 	currentStream io.ReadCloser
-	currentCmd    *exec.Cmd
 	samplesRead   int64 // samples read from current source
 	totalRead     int64 // total samples read across all sources
 }
@@ -54,13 +52,12 @@ func (r *MultiSourceReader) openNextSource() error {
 	}
 
 	// Open FFmpeg stream
-	stream, cmd, err := PCMStream(r.ctx, audioPath)
+	stream, err := OpenPCM(r.ctx, audioPath)
 	if err != nil {
 		return fmt.Errorf("failed to open %s: %w", audioPath, err)
 	}
 
 	r.currentStream = stream
-	r.currentCmd = cmd
 	r.samplesRead = 0
 
 	// Handle offset: skip samples if needed
@@ -92,11 +89,6 @@ func (r *MultiSourceReader) closeCurrentSource() {
 	if r.currentStream != nil {
 		r.currentStream.Close()
 		r.currentStream = nil
-	}
-	if r.currentCmd != nil {
-		r.currentCmd.Process.Kill()
-		r.currentCmd.Wait()
-		r.currentCmd = nil
 	}
 }
 
