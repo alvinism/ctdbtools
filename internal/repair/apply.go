@@ -88,7 +88,7 @@ func ApplyCorrections(
 		}
 
 		// Single-file mode with cached samples
-		audioPath := filepath.Join(outputDir, "album"+ext)
+		audioPath := filepath.Join(outputDir, outputBaseName(opts)+ext)
 		if _, err := os.Stat(audioPath); err == nil && !opts.Force {
 			return nil, fmt.Errorf("output file already exists: %s (use --force to overwrite)", audioPath)
 		}
@@ -107,7 +107,7 @@ func ApplyCorrections(
 
 	// Fall back to FFmpeg-based correction (original path)
 	// Check if output already exists
-	audioPath := filepath.Join(outputDir, "album"+ext)
+	audioPath := filepath.Join(outputDir, outputBaseName(opts)+ext)
 	if _, err := os.Stat(audioPath); err == nil && !opts.Force {
 		return nil, fmt.Errorf("output file already exists: %s (use --force to overwrite)", audioPath)
 	}

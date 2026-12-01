@@ -25,13 +25,7 @@ func WriteOutputFiles(outputDir string, result *RepairResult, layout toc.Layout,
 	}
 	ext := format.Extension()
 
-	// Determine base name for output files (preserve original CUE filename if available)
-	baseName := "album"
-	if opts.OriginalCuePath != "" {
-		cueBase := filepath.Base(opts.OriginalCuePath)
-		cueExt := filepath.Ext(cueBase)
-		baseName = cueBase[:len(cueBase)-len(cueExt)]
-	}
+	baseName := outputBaseName(opts)
 
 	// Set file paths based on split-track vs single-file mode
 	if opts.IsSplitTrack {
@@ -103,6 +97,17 @@ func WriteOutputFiles(outputDir string, result *RepairResult, layout toc.Layout,
 	}
 
 	return files, nil
+}
+
+// outputBaseName returns the name, without extension, shared by the output CUE
+// sheet and the audio file of a single-image repair: the original CUE sheet's
+// name if there is one, else "album".
+func outputBaseName(opts RepairOptions) string {
+	if opts.OriginalCuePath == "" {
+		return "album"
+	}
+	base := filepath.Base(opts.OriginalCuePath)
+	return base[:len(base)-len(filepath.Ext(base))]
 }
 
 // deriveOutputFilenameWithExt derives the output filename from original source path with specified extension.
